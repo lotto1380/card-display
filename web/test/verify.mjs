@@ -314,6 +314,58 @@ const [patternDownload] = await Promise.all([calPage.waitForEvent('download', { 
 check('calibrate.html loads cleanly and offers the pattern download', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png', [patternDownload.suggestedFilename(), ...calErrors].join(' | '));
 await calPage.close();
 
+// Crop safety: black-framed cards on dark tables. Invented faces only.
+await page.evaluate(() => {
+  const S = window.__scenes;
+  // Tall art, a type line, and a power/toughness box that hangs below it.
+  S.tokenCard = () => {
+    const c = document.createElement('canvas'); c.width = 700; c.height = 980;
+    const g = c.getContext('2d');
+    g.fillStyle = '#0c0c0c'; g.fillRect(0, 0, 700, 980);
+    g.fillStyle = '#d6d8ce'; g.fillRect(34, 38, 632, 54); g.fillRect(34, 816, 632, 54); g.fillRect(556, 878, 114, 52);
+    g.fillStyle = '#9db4c8'; g.fillRect(36, 98, 628, 712);
+    g.fillStyle = '#5d7a4a'; g.fillRect(36, 600, 628, 210);
+    g.fillStyle = '#111'; g.font = 'bold 34px Arial'; g.fillText('Test Token', 270, 78); g.fillText('Test Type Line', 52, 855); g.fillText('/', 590, 916);
+    return c;
+  };
+  // A light art band between two dark panels: the band alone looks like a landscape card.
+  S.bandCard = () => {
+    const c = document.createElement('canvas'); c.width = 700; c.height = 980;
+    const g = c.getContext('2d');
+    g.fillStyle = '#17171b'; g.fillRect(0, 0, 700, 980);
+    g.fillStyle = '#c9b39a'; g.fillRect(0, 120, 700, 500);
+    g.fillStyle = '#eee'; g.font = 'bold 40px Arial'; g.fillText('Test Card', 40, 75);
+    g.font = '30px Arial'; for (let i = 0; i < 6; i++) g.fillText('Synthetic rules text for the crop test.', 40, 700 + i * 40);
+    return c;
+  };
+  // The card on a plain table, turned by degrees. Returns the photo and the true corners.
+  S.onTable = (card, color, degrees) => {
+    const c = document.createElement('canvas'); c.width = 1200; c.height = 1600;
+    const g = c.getContext('2d'), a = degrees * Math.PI / 180;
+    g.fillStyle = color; g.fillRect(0, 0, 1200, 1600);
+    g.translate(600, 800); g.rotate(a); g.drawImage(card, -350, -490);
+    const corners = [[-350, -490], [350, -490], [350, 490], [-350, 490]].map(([x, y]) => [600 + x * Math.cos(a) - y * Math.sin(a), 800 + x * Math.sin(a) + y * Math.cos(a)]);
+    return { photo: c, corners };
+  };
+});
+const safety = await page.evaluate(() => {
+  const cd = window.__cardDisplay, S = window.__scenes;
+  const worst = (found, truth) => Math.max(...found.corners.map((p, i) => Math.hypot(p[0] - truth[i][0], p[1] - truth[i][1]))) / 980;
+  const dark = [0, 4, -9].map(deg => { const s = S.onTable(S.tokenCard(), '#2a2a2e', deg), f = cd.findCardQuad(s.photo); return f && f.sure ? worst(f, s.corners) : 1; });
+  // Frame and table are the same black, so the true edge cannot be seen.
+  const hidden = [0, 4, -9].map(deg => cd.detectCard(S.onTable(S.tokenCard(), '#0c0c0c', deg).photo) === null);
+  const band = [0, 4].map(deg => { const f = cd.findCardQuad(S.onTable(S.bandCard(), '#26262a', deg).photo); return !(f && f.sure && f.landscape); });
+  const s = S.onTable(S.tokenCard(), '#2a2a2e', 4), card = cd.straightenCard(s.photo, s.corners);
+  const out = cd.preparePhoto(s.photo, { card, trim: false });
+  const crossed = cd.straightenCard(s.photo, [s.corners[2], s.corners[1], s.corners[0], s.corners[3]]);
+  return { dark, hidden, band, manual: [card.width, card.height, out.width, out.height], crossed: crossed === null };
+});
+check('black-framed card on a dark table: corners within 1.5%', safety.dark.every(v => v <= 0.015), JSON.stringify(safety.dark.map(v => +v.toFixed(4))));
+check('no slanted guess when the frame cannot be told from the table', safety.hidden.every(Boolean), JSON.stringify(safety.hidden));
+check('an art band is never taken for a sideways card', safety.band.every(Boolean), JSON.stringify(safety.band));
+check('marked corners give a 900×1200 card and a 300×400 image', safety.manual.join() === '900,1200,300,400', safety.manual.join());
+check('crossed corners are refused', safety.crossed);
+
 // Live OCR with the vendored Tesseract files on a rendered card-like image.
 const ocrResult = await page.evaluate(async () => {
   const cd = window.__cardDisplay;
@@ -432,6 +484,104 @@ check('card found: review defaults to Auto', autoState.auto === 'true' && /found
 check('Crop toggle redraws the preview', toggled === 'true' && autoSig !== fullSig);
 await page.click('#btn-back');
 await page.waitForSelector('#screen-library:not([hidden])');
+// Corner editor: drag a handle, nudge it with a key, cross the corners, save.
+const openScene = async p => {
+  await p.click('#btn-scan');
+  await p.click('#btn-sheet-continue');
+  await p.waitForSelector('#screen-camera:not([hidden])');
+  const [chooser] = await Promise.all([p.waitForEvent('filechooser'), p.click('#btn-choose')]); // clears the input, so the same photo can be chosen again
+  await chooser.setFiles(scenePath);
+  await p.waitForSelector('#screen-review:not([hidden])', { timeout: 15000 });
+  await p.click('#btn-crop-manual');
+  await p.waitForSelector('#corner-editor:not([hidden])');
+};
+const handlePos = p => p.evaluate(() => [...document.querySelectorAll('.corner')].map(el => el.style.left + ' ' + el.style.top));
+const handleCenter = async (p, i) => { const b = await p.locator('.corner').nth(i).boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+const loupeHidden = p => p.evaluate(() => document.getElementById('corner-loupe').hidden);
+const confirmDisabled = p => p.evaluate(() => document.getElementById('btn-confirm').disabled);
+const mouseDrag = async (i, dx, dy) => {
+  await page.locator('.corner').nth(i).scrollIntoViewIfNeeded();
+  const [x, y] = await handleCenter(page, i);
+  await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + dx, y + dy, { steps: 5 });
+  const during = await loupeHidden(page);
+  await page.mouse.up();
+  return during;
+};
+await openScene(page);
+await page.screenshot({ path: resolve(outDir, 'corners.png'), fullPage: true });
+const cornersBefore = await handlePos(page), cornersSig = await previewSig();
+const loupeDuring = await mouseDrag(0, 30, 30);
+const cornersAfter = await handlePos(page);
+check('corner drag redraws the preview', cornersSig !== await previewSig() && cornersAfter[0] !== cornersBefore[0]);
+check('corner drag leaves the other three handles alone', same(cornersAfter.slice(1), cornersBefore.slice(1)), JSON.stringify(cornersAfter));
+check('magnifier shows during a drag and hides on release', !loupeDuring && await loupeHidden(page));
+await page.locator('.corner').nth(0).press('ArrowRight');
+const cornersNudged = await handlePos(page);
+check('an arrow key moves a handle', cornersNudged[0] !== cornersAfter[0] && same(cornersNudged.slice(1), cornersAfter.slice(1)));
+const span = await page.evaluate(() => { const [a, , c] = [...document.querySelectorAll('.corner')].map(el => el.getBoundingClientRect()); return [c.x - a.x, c.y - a.y]; });
+await mouseDrag(0, span[0] + 50, span[1] + 50);
+const crossedDisabled = await confirmDisabled(page);
+await page.click('#btn-crop-full');
+check('crossed corners disable Confirm; Full frame enables it again', crossedDisabled && !(await confirmDisabled(page)));
+await page.click('#btn-crop-manual');
+await mouseDrag(0, -span[0] - 50, -span[1] - 50);
+await page.fill('#f-name', 'Manual Crop');
+await page.click('#btn-confirm');
+await page.waitForSelector('#screen-final:not([hidden])', { timeout: 10000 });
+const manualFinal = await page.evaluate(() => ({ title: document.getElementById('title').textContent, photo: document.getElementById('corner-photo').width }));
+check('a manual crop saves and opens the final screen', manualFinal.title === 'Manual Crop', JSON.stringify(manualFinal));
+check('the editor drops its copy of the photo when the review ends', manualFinal.photo === 0);
+await page.click('#btn-final-back');
+await page.waitForSelector('#screen-library:not([hidden])');
+
+// The same drag by touch. A swipe on the photo itself scrolls the page (so the
+// gesture is real); a drag on a handle must not.
+const touchContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+const touchPage = await touchContext.newPage();
+touchPage.on('pageerror', e => errors.push('touch pageerror: ' + e.message));
+await touchPage.goto(base);
+await touchPage.waitForFunction(() => window.__cardDisplay);
+await touchPage.click('[data-game="mtg"]');
+await openScene(touchPage);
+const cdp = await touchContext.newCDPSession(touchPage);
+const touchDrag = async (x, y, dx, dy) => {
+  const send = (type, points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+  await send('touchStart', [{ x, y }]);
+  for (let s = 1; s <= 8; s++) { await send('touchMove', [{ x: x + dx * s / 8, y: y + dy * s / 8 }]); await touchPage.waitForTimeout(16); }
+  await send('touchEnd', []);
+  await touchPage.waitForTimeout(200);
+};
+const scrollY = () => touchPage.evaluate(() => window.scrollY);
+await touchPage.evaluate(() => document.querySelector('.corner-stage').scrollIntoView({ block: 'center' }));
+await touchPage.waitForTimeout(200);
+await touchPage.screenshot({ path: resolve(outDir, 'corners-touch.png') });
+const touchBefore = await handlePos(touchPage), scrollBefore = await scrollY();
+const [hx, hy] = await handleCenter(touchPage, 0);
+await touchDrag(hx, hy, 20, -60);
+const touchAfter = await handlePos(touchPage), scrollAfter = await scrollY();
+const stageBox = await touchPage.locator('#corner-photo').boundingBox();
+await touchDrag(stageBox.x + stageBox.width / 2, stageBox.y + stageBox.height / 2, 0, -60);
+const scrollSwipe = await scrollY();
+check('touch: dragging a handle moves it and does not scroll the page', touchAfter[0] !== touchBefore[0] && same(touchAfter.slice(1), touchBefore.slice(1)) && scrollAfter === scrollBefore && scrollSwipe !== scrollAfter, JSON.stringify({ scrollBefore, scrollAfter, scrollSwipe }));
+// Every handle, pushed past the photo's edge, stops at the edge and can still be grabbed.
+const reachable = [];
+for (const [i, dx, dy] of [[0, -400, -600], [1, 400, -600], [2, 400, 600], [3, -400, 600]]) {
+  await touchPage.locator('.corner').nth(i).evaluate(el => el.scrollIntoView({ block: 'center' }));
+  await touchPage.waitForTimeout(100);
+  const [x, y] = await handleCenter(touchPage, i);
+  await touchDrag(x, y, dx, dy);
+  reachable.push(await touchPage.locator('.corner').nth(i).evaluate(el => {
+    el.scrollIntoView({ block: 'center' });
+    const b = el.getBoundingClientRect(), hit = (px, py) => document.elementFromPoint(px, py) === el;
+    return hit(b.x + b.width / 2, b.y + b.height / 2) && hit(b.x + 2, b.y + b.height / 2) && hit(b.right - 2, b.y + b.height / 2);
+  }));
+}
+const edgePos = await handlePos(touchPage);
+check('touch: handles stay reachable at the photo\'s edges', reachable.every(Boolean) && same(edgePos, ['0% 0%', '100% 0%', '100% 100%', '0% 100%']), JSON.stringify([reachable, edgePos]));
+await touchPage.evaluate(() => document.querySelector('.corner-stage').scrollIntoView({ block: 'center' }));
+await touchPage.screenshot({ path: resolve(outDir, 'corners-touch-edges.png') });
+await touchContext.close();
+
 // Copy card from two photos: scan the copier, scan the target, review, save.
 const cardPng = async lines => page.evaluate(async lines => {
   const c = document.createElement('canvas'); c.width = 900; c.height = 1200;
