@@ -4,9 +4,9 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '0.8.0';
+  const APP_VERSION = '0.9.0';
 
-  const { INKS, PALETTE, buildTestPattern, buildTextCard, bytesToCanvas, canvasToPngBytes, convertForPanel, detectCard, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, measureInks, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, straightenCard, trimBorder } = window.CDPipeline;
+  const { INKS, PALETTE, buildTestPattern, buildTextCard, bytesToCanvas, canvasToPngBytes, cleanPaper, convertForPanel, detectCard, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, measureInks, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, straightenCard, trimBorder } = window.CDPipeline;
   const { checkLight, evenLight, isBlurry, mergeCards, readLight } = window.CDLight;
   const { copyPatterns, exceptClause, mergeCopy, mergeDraft, ocr, parseOcrText } = window.CDOcr;
   const { initStorage, repo, store } = window.CDStorage;
@@ -270,6 +270,7 @@
       state.review = {
         outputs: { full: preparePhoto(source, { crop: 'full' }), auto: null, manual: null }, crop: straight ? 'auto' : 'manual',
         unmarked: !straight, // no card found: the user marks the corners, or picks Full frame, before saving
+        guessed: !!found && !straight, // the handles start on the app's best guess
         warnings: quality.warnings, edit: cornerSetup(source, found), autoText: {},
         cards: {}, light: 'even', second: null, // cards: per crop, the straightened card and how the light fell on it
       };
@@ -351,7 +352,7 @@
     $('btn-crop-auto').disabled = !outputs.auto;
     $('btn-corner-ok').hidden = !state.review.unmarked;
     $('btn-confirm').disabled = crop === 'manual' && (state.review.unmarked || !outputs.manual);
-    $('crop-note').textContent = crop === 'manual' ? (state.review.unmarked ? 'No clear card edge found. Drag the four handles onto the card’s corners, or tap Full frame to keep the whole photo.' : 'Cropped to your corners.')
+    $('crop-note').textContent = crop === 'manual' ? (state.review.unmarked ? (state.review.guessed ? 'Is this your card? If the four handles sit on its corners, tap The corners are right. If not, drag them there.' : 'No clear card edge found. Drag the four handles onto the card’s corners, or tap Full frame to keep the whole photo.') : 'Cropped to your corners.')
       : crop === 'auto' ? 'Card found and straightened. If an edge is off, tap Corners.'
       : 'This is the whole photo, with everything around the card. Tap Corners to mark the card.';
     $('corner-editor').hidden = crop !== 'manual';
@@ -519,6 +520,7 @@
     if (view.width !== photo.width || view.height !== photo.height || !state.review.editorDrawn) {
       view.width = photo.width; view.height = photo.height;
       view.getContext('2d').drawImage(photo, 0, 0);
+      view.parentElement.style.setProperty('--photo-ratio', photo.width / photo.height);
       state.review.editorDrawn = true;
     }
     placeHandles();
@@ -924,5 +926,5 @@
   }
 
   // Exposed for the verification script only.
-  window.__cardDisplay = { checkLight, evenLight, isBlurry, mergeCards, readLight, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
+  window.__cardDisplay = { checkLight, evenLight, isBlurry, mergeCards, readLight, INKS, cleanPaper, convertForPanel, buildTestPattern, measureInks, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
 })();

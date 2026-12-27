@@ -151,8 +151,10 @@
   }
 
   // The straightened card with its light evened out and its color cast removed.
-  // Near-even, neutral light returns the card untouched.
-  function evenLight(card, light) {
+  // Glare is taken off first, where a black border shows how much there is.
+  // Near-even, neutral light without glare returns the card untouched.
+  function evenLight(shot, light) {
+    const card = liftVeil(shot);
     if (!light) return card;
     const uneven = light.ratio >= LIGHT.ignore, tinted = light.tint.some(t => Math.abs(t - 1) > 0.02);
     if (!uneven && !tinted) return card;
@@ -165,6 +167,138 @@
         const gx = Math.min(N - 1e-6, x / (w - 1) * N), i = Math.floor(gx), fx = gx - i, k = j * (N + 1) + i;
         const g = (grid[k] * (1 - fx) + grid[k + 1] * fx) * (1 - fy) + (grid[k + N + 1] * (1 - fx) + grid[k + N + 2] * fx) * fy;
         d[p] *= g * light.tint[0]; d[p + 1] *= g * light.tint[1]; d[p + 2] *= g * light.tint[2];
+      }
+    }
+    out.getContext('2d').putImageData(id, 0, 0);
+    if (hazy.has(card)) hazy.set(out, hazy.get(card));
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Glare on a black-bordered card
+  // ---------------------------------------------------------------------------
+  const VEIL = {
+    inside: [0.034, 0.075], edge: 22, framed: 0.45, // where the border ends, how much lighter the print there is, along how much of the way
+    w: 45, h: 60, band: [0.010, 0.026], // small copy; where in the border to read, as shares of the card's width
+    ink: 75, rough: 9, chroma: 34, // a black border: this dark somewhere, this smooth along the edge, this gray
+    start: 10, most: 215, reach: 3, wide: 7, trust: 0.9, over: 1.5, thick: 130, // ignore less than this much glare; cap; how far around a point its darkest print may be
+  };
+
+  // Glare lays an even white veil over the print. A black border shows exactly
+  // how much, all the way around: it should be black. The veil is read there,
+  // carried across the card, and never taken to be more than the darkest print
+  // nearby. Returns null when the card has no black border or no glare.
+  function readVeil(card) {
+    const wide = card.width > card.height, w = wide ? VEIL.h : VEIL.w, h = wide ? VEIL.w : VEIL.h;
+    const W = card.width, H = card.height, short = Math.min(W, H), d = pixels(card).data;
+    const [near, far] = VEIL.band.map(b => Math.round(b * short));
+    // The border as a ring of cells: color of its middle, cell by cell.
+    const ring = [];
+    const cell = (x, y, dx, dy, span) => { // darkest usual color across the band, so a stray light edge does not count
+      const best = [255, 255, 255];
+      let low = 999;
+      for (let k = near; k <= far; k += 2) {
+        const sum = [0, 0, 0];
+        let n = 0;
+        for (let t = -span; t <= span; t += 2) {
+          const X = clamp(Math.round(x + dx * k + (dx ? 0 : t)), 0, W - 1), Y = clamp(Math.round(y + dy * k + (dy ? 0 : t)), 0, H - 1), p = (Y * W + X) * 4;
+          sum[0] += d[p]; sum[1] += d[p + 1]; sum[2] += d[p + 2]; n++;
+        }
+        const c = sum.map(v => v / n), l = luma(...c);
+        if (l < low) { low = l; best[0] = c[0]; best[1] = c[1]; best[2] = c[2]; }
+      }
+      return best;
+    };
+    const sx = W / w, sy = H / h;
+    for (let x = 0; x < w; x++) ring.push([x, 0, cell((x + 0.5) * sx, 0, 0, 1, sx)]);
+    for (let y = 1; y < h; y++) ring.push([w - 1, y, cell(W - 1, (y + 0.5) * sy, -1, 0, sy)]);
+    for (let x = w - 2; x >= 0; x--) ring.push([x, h - 1, cell((x + 0.5) * sx, H - 1, 0, -1, sx)]);
+    for (let y = h - 2; y > 0; y--) ring.push([0, y, cell(0, (y + 0.5) * sy, 1, 0, sy)]);
+    const N = ring.length, soft = [0, 1, 2].map(c => ring.map((_, i) => { // running median, then mean
+      const v = [];
+      for (let k = -3; k <= 3; k++) v.push(ring[(i + k + N) % N][2][c]);
+      return v.sort((a, b) => a - b)[3];
+    }));
+    const smooth = soft.map(v => v.map((_, i) => { let a = 0; for (let k = -2; k <= 2; k++) a += v[(i + k + N) % N]; return a / 5; }));
+    const light = smooth[0].map((_, i) => luma(smooth[0][i], smooth[1][i], smooth[2][i]));
+    const sorted = [...light].sort((a, b) => a - b), ink = sorted[Math.floor(N * 0.1)];
+    const rough = ring.map((r, i) => Math.abs(luma(...r[2]) - light[i])).sort((a, b) => a - b)[Math.floor(N * 0.7)];
+    const tinted = light.map((_, i) => Math.max(smooth[0][i], smooth[1][i], smooth[2][i]) - Math.min(smooth[0][i], smooth[1][i], smooth[2][i])).sort((a, b) => a - b)[Math.floor(N * 0.7)];
+    // A border ends: the print inside differs from it along much of the way.
+    const lumaAt = (x, y) => { const p = (clamp(Math.round(y), 0, H - 1) * W + clamp(Math.round(x), 0, W - 1)) * 4; return luma(d[p], d[p + 1], d[p + 2]); };
+    const step = ring.filter(([x, y], i) => {
+      const gx = (x + 0.5) * sx, gy = (y + 0.5) * sy, dx = x === 0 ? 1 : x === w - 1 ? -1 : 0, dy = dx ? 0 : y === 0 ? 1 : -1;
+      for (let k = VEIL.inside[0]; k <= VEIL.inside[1]; k += 0.004) if (lumaAt(dx ? (dx > 0 ? k * short : W - 1 - k * short) : gx, dy ? (dy > 0 ? k * short : H - 1 - k * short) : gy) - light[i] > VEIL.edge) return true;
+      return false;
+    }).length / N;
+    if (step < VEIL.framed || ink > VEIL.ink || rough > VEIL.rough || tinted > VEIL.chroma || sorted[N - 1] - ink < VEIL.start) return null;
+    const base = [0, 1, 2].map(c => [...smooth[c]].sort((a, b) => a - b)[Math.floor(N * 0.1)]);
+    // Carry the ring's veil across the card (each cell the mean of its neighbors).
+    const small = pixels(drawScaled(card, 0, 0, W, H, w, h)).data;
+    const veil = [0, 1, 2].map(c => {
+      const v = new Float32Array(w * h), fixed = new Uint8Array(w * h);
+      let mean = 0;
+      ring.forEach(([x, y], i) => { const a = clamp(smooth[c][i] - base[c] - VEIL.start / 2, 0, VEIL.most); v[y * w + x] = a; fixed[y * w + x] = 1; mean += a / N; });
+      for (let i = 0; i < v.length; i++) if (!fixed[i]) v[i] = mean;
+      for (let pass = 0; pass < 260; pass++) for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        v[i] += 1.88 * ((v[i - 1] + v[i + 1] + v[i - w] + v[i + w]) / 4 - v[i]);
+      }
+      // Never more than the darkest print close by. Glare is often strongest
+      // away from the border: where even a wide patch of print holds nothing
+      // dark, most of what is missing is taken as glare too.
+      const darkest = reach => {
+        const o = new Float32Array(w * h);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          let m = 255;
+          for (let j = -reach; j <= reach; j++) for (let k = -reach; k <= reach; k++) {
+            const q = small[(clamp(y + j, 0, h - 1) * w + clamp(x + k, 0, w - 1)) * 4 + c];
+            if (q < m) m = q;
+          }
+          o[y * w + x] = m;
+        }
+        return o;
+      };
+      const low = darkest(VEIL.reach), far = blur(blur(darkest(VEIL.wide), w, h, 3), w, h, 3), peak = Math.max(...smooth[c]) - base[c];
+      for (let i = 0; i < v.length; i++) {
+        const inner = Math.min(VEIL.trust * (far[i] - base[c]), VEIL.over * peak);
+        v[i] = Math.max(0, Math.min(Math.max(v[i], inner), low[i] - base[c] * 0.5));
+      }
+      return blur(blur(v, w, h, 2), w, h, 1);
+    });
+    return { w, h, veil };
+  }
+
+  // The card with that veil taken off: what glare lifted goes back to black,
+  // white stays white.
+  const lifted = new WeakMap(); // the review asks for the same card several times
+  const hazy = new WeakMap(); // cleaned card → where the glare was too thick to undo
+  function liftVeil(card) {
+    if (!lifted.has(card)) {
+      const read = readVeil(card), out = takeOff(card, read);
+      lifted.set(card, out);
+      if (read) hazy.set(out, thickest(read));
+    }
+    return lifted.get(card);
+  }
+
+  function thickest({ w, h, veil }) {
+    let n = 0, su = 0, sv = 0;
+    for (let i = 0; i < w * h; i++) if (Math.min(veil[0][i], veil[1][i], veil[2][i]) > VEIL.thick) { n++; su += (i % w + 0.5) / w; sv += (Math.floor(i / w) + 0.5) / h; }
+    return { share: n / (w * h), u: su / n, v: sv / n };
+  }
+
+  function takeOff(card, read) {
+    if (!read) return card;
+    const { w, h, veil } = read, W = card.width, H = card.height, out = makeCanvas(W, H), id = pixels(card), d = id.data;
+    for (let y = 0, p = 0; y < H; y++) {
+      const gy = clamp((y + 0.5) * h / H - 0.5, 0, h - 1.001), j = Math.floor(gy), fy = gy - j;
+      for (let x = 0; x < W; x++, p += 4) {
+        const gx = clamp((x + 0.5) * w / W - 0.5, 0, w - 1.001), i = Math.floor(gx), fx = gx - i, k = j * w + i;
+        for (let c = 0; c < 3; c++) {
+          const v = veil[c], a = (v[k] * (1 - fx) + v[k + 1] * fx) * (1 - fy) + (v[k + w] * (1 - fx) + v[k + w + 1] * fx) * fy;
+          d[p + c] = 255 * (d[p + c] - a) / (255 - a);
+        }
       }
     }
     out.getContext('2d').putImageData(id, 0, 0);
@@ -186,6 +320,8 @@
         if (l[i] / gain >= LIGHT.blown || (light && light.white && l[i] >= light.white(u, v) * gain * LIGHT.over)) { n++; su += u; sv += v; }
       }
     }
+    const haze = hazy.get(card);
+    if (haze && haze.share * w * h > n) { n = haze.share * w * h; su = haze.u * n; sv = haze.v * n; }
     if (n / (w * h) >= LIGHT.share) {
       const row = sv / n < 0.36 ? 'top' : sv / n > 0.64 ? 'bottom' : '', col = su / n < 0.36 ? 'left' : su / n > 0.64 ? 'right' : '';
       const where = row && col ? `on the ${row} ${col}` : row ? `at the ${row}` : col ? `on the ${col} side` : 'in the middle';
@@ -371,5 +507,5 @@
     return { card: out, filled: filled / (W * H) };
   }
 
-  window.CDLight = { LIGHT, readLight, evenLight, checkLight, isBlurry, mergeCards };
+  window.CDLight = { LIGHT, readLight, evenLight, readVeil, liftVeil, checkLight, isBlurry, mergeCards };
 })();

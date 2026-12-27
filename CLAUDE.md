@@ -19,8 +19,8 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 
 - Portrait 300 × 400, opaque RGB PNG.
 - Only four exact colors: (0,0,0), (255,255,255), (255,0,0), (255,255,0).
-- Photos: detect the card → straighten → even out the light (web only) → trim black border → cover-fit 3:4
-  (fallback: center-crop) → resize → `convertForPanel`: levels (the photo's own
+- Photos: detect the card → straighten → take off glare and even out the light (web only) → trim black border → cover-fit 3:4
+  (fallback: center-crop) → resize → `cleanPaper` (web only) → `convertForPanel`: levels (the photo's own
   black and white points) → lift dark art → sharpen lightness → split each pixel
   into ink shares (white, red, yellow, rest black) → serpentine Floyd–Steinberg
   against the inks (weights 7/16, 3/16, 5/16, 1/16; nearest ink by 0.30/0.59/0.11
@@ -54,7 +54,7 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 ## Commands
 
 ```sh
-cd web && npm install && npm test      # 115 checks: contract, auto-crop, crop safety, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
+cd web && npm install && npm test      # 122 checks: contract, auto-crop, crop safety, tilt, glare, text boxes, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
 cd web && npm run serve                 # http://localhost:8080
 cd web && npm run icons                 # regenerate icons/ with headless Chromium
 ```
@@ -77,11 +77,16 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   card (a patterned table such as wood hides it), `findFrameQuad` looks for a black border:
   four long straight steps from lighter outside to nearly black inside, with a band of black
   behind each and the table's own hue and grain beside it. Steps are ratios, so lamp light and
-  shadows do not matter; its thresholds are in `FRAME`, tested as a set too. `sure: false` is only a
+  shadows do not matter; its thresholds are in `FRAME`, tested as a set too. A tilted card passes
+  only when `offCard` says its four corners could be a real 63 × 88 mm card seen by a phone
+  (`TILT`). Parts of a side lost in deep shadow count neither way, one side may be washed out
+  when the other three and the shape are very good, and `cutsAcross` rejects a line inside the
+  card, where the border carries on past the corners. `sure: false` is only a
   starting point for the corner handles, never a crop: `detectCard` returns null for it.
 - With no sure card the review opens on Corners, never on Full frame: `state.review.unmarked`
   keeps Confirm disabled until the user moves a handle, accepts the corners, or picks Full frame.
-  `scrollToEditor` then brings the photo and its four handles on screen.
+  `scrollToEditor` then brings the photo and its four handles on screen. `.corner-stage` limits
+  the photo's height so the note and The corners are right fit on a 390 × 664 screen too.
 - Corners editor (review screen, `data-crop="manual"`): four handles, dragged or nudged
   with the arrow keys; `straightenCard` warps from them. A manual crop skips the border
   trim (`preparePhoto` `trim: false`): what the user marks is exactly what is used. The
@@ -91,10 +96,17 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   how the light falls from the surface AROUND the card, never from the card, so dark or
   bright art cannot be mistaken for light. It returns null when the surface cannot tell (too
   little, too dark, patterned). `evenLight` returns the same canvas when the light is already
-  even. On near-white paper it also removes the light's color cast. `mergeCards` lines a second
+  even. On near-white paper it also removes the light's color cast. First it calls `liftVeil`:
+  glare lays a white veil over the print, and a black border, which should read black, shows how
+  much there is all the way around (`VEIL`). Cards without a black border are left alone. `mergeCards` lines a second
   photo up with the first and takes it only where the first is brighter, since glare only adds
   light; it returns null for a different card. `checkLight` and `isBlurry` make the warnings.
   Thresholds are in `LIGHT` / `PAIR`, tested as a set: do not retune them casually.
+- `cleanPaper` works on the 300 × 400 copy just before `convertForPanel`: wide, even, pale
+  boxes with straight, framed edges and print in them become pure paper and solid print, so no
+  stray dots and no broken strokes. Art, tinted boxes, and cards where no box is found are left
+  exactly as they are. Its thresholds are in `PAPER`, tested as a set. It sits outside
+  `convertForPanel` on purpose: the shared fixture and its hash do not change.
 - In the review, `state.review.cards[crop]` holds each crop's straightened card and its light;
   `finishCard` redoes light → second photo → output for one crop. The second photo lives in
   `state.review` only, so `endReview()` drops it. `processSource` treats a photo taken while a
