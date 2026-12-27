@@ -42,7 +42,7 @@ offline support.
 ### Photo pipeline
 
 `preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**. Between detecting
-and trimming, `light.js` evens out the light: it reads how the light falls from the surface
+and trimming, `light.js` takes off glare where a black border shows how much there is, and evens out the light: it reads how the light falls from the surface
 around the card (plain white paper works best), so the art itself is never touched by
 mistake, and fills glare in from a second photo when the user adds one:
 
@@ -57,7 +57,9 @@ mistake, and fills glare in from a second photo when the user adds one:
    card). The largest sure result wins. Anything else is not cropped, only offered as
    a starting point for the corner handles. On a patterned table such as wood, where the
    color distances see no card, it looks for a black border instead: four long steps from a
-   lighter surface to black, whatever the lamp light does. `detectCard` then warps a sure result to a
+   lighter surface to black, whatever the lamp light does. A tilted card is accepted when its
+   four corners could be a real card seen by a phone, and part of an edge may be lost in
+   shadow. `detectCard` then warps a sure result to a
    straight 900 × 1200 card, or 1200 × 900 for a landscape card (SWU leaders and bases).
 2. `trimBorder` removes a solid dark frame (rows/columns ≥ 92% with luminance < 64),
    at most 7% per side, nothing if under 1.5% (borderless cards), and gives back a
@@ -66,7 +68,8 @@ mistake, and fills glare in from a second photo when the user adds one:
    Rotate 90° export.
 3. `fitToCard` crops the long axis to 3:4 by at most 4%; any remaining mismatch is
    letterboxed in white, never stretched.
-4. Resize to 300 × 400, then `convertForPanel`: stretch the photo's black and white
+4. Resize to 300 × 400. `cleanPaper` turns text boxes into pure paper and solid print and
+   leaves the art alone. Then `convertForPanel`: stretch the photo's black and white
    points, lift dark art, sharpen lightness, split each pixel into shares of the
    panel's inks (ignoring faint color casts), and Floyd–Steinberg dither against the
    inks, every second row right to left. The Flutter app runs the same conversion;
