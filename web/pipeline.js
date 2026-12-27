@@ -801,10 +801,11 @@
     return out;
   }
 
-  function ditherRegion(img, r) {
+  function ditherRegion(img, r, straight = false) {
     const c = drawScaled(img, r.x, r.y, r.w, r.h, W, H);
-    const g = c.getContext('2d');
-    g.putImageData(convertForPanel(g.getImageData(0, 0, W, H)), 0, 0);
+    const g = c.getContext('2d'), id = g.getImageData(0, 0, W, H);
+    if (straight) cleanPaper(id);
+    g.putImageData(convertForPanel(id), 0, 0);
     return c;
   }
 
@@ -812,6 +813,128 @@
   // falling back to the center crop when no card is found. crop 'full': the
   // center crop (port of ImageProcessor.preparePhoto). Pass `card` to reuse a
   // detectCard result, and trim: false to keep the card's edge as marked.
+  const PAPER = {
+    wide: 0.55, tall: 9, most: 0.45, bar: 0.09, fill: 0.72, straight: 0.7, frame: 0.12, // a text box: at least this share of the width, this many rows, at most this share of the height (and a title bar), this much of its rectangle
+    light: 0.42, chroma: 48, step: 7, // paper: this light next to the card's own white, this gray, this even
+    ink: 0.66, inkMin: 0.008, inkMax: 0.4, // print this dark next to the paper shows it is a text box: some, not too much
+    cut: 0.42, faint: 0.22, // print starts this far down toward the darkest stroke nearby; anything fainter is not print
+    run: 36, frameRun: 110, gap: 14, notch: 18, line: 0.78, // a frame line: this many pixels long (for bars, for any box), this dark next to the paper; gaps this tall are print, and the frame may be this far off where a notch cuts the box
+    mark: 60, // stronger color than this is a symbol and keeps its color
+  };
+
+  // Text boxes on the panel-size card become clean paper with solid print, so
+  // shading and noise in them leave no stray dots and thin strokes stay whole.
+  // A box is a wide, even, pale rectangle with print in it. Art, and a card
+  // where no such rectangle is found, is left exactly as it was.
+  function cleanPaper(id) {
+    const { width: w, height: h, data: d } = id, n = w * h;
+    const y0 = new Float64Array(n), lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    for (let i = 0, p = 0; i < n; i++, p += 4) y0[i] = lum(d[p], d[p + 1], d[p + 2]);
+    const sorted = Float64Array.from(y0).sort(), white = Math.max(120, sorted[Math.floor(n * 0.99)]), black = sorted[Math.floor(n * 0.01)];
+    // The paper under the print: a closing fills in strokes, dark on light.
+    const slide = (src, r, pick) => {
+      const pass = (a, step, len, lines, lead) => {
+        const o = new Float64Array(n);
+        for (let l = 0; l < lines; l++) for (let k = 0; k < len; k++) {
+          let v = a[l * lead + k * step];
+          for (let j = Math.max(0, k - r); j <= Math.min(len - 1, k + r); j++) v = pick(v, a[l * lead + j * step]);
+          o[l * lead + k * step] = v;
+        }
+        return o;
+      };
+      return pass(pass(src, 1, w, h, w), w, h, w, 1);
+    };
+    const paper = boxBlur2(slide(slide(slide(y0, 1, Math.min), 5, Math.max), 4, Math.min), w, h, 1);
+    const wide = boxBlur2(paper, w, h, 3), pale = new Uint8Array(n), chroma = i => Math.max(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]) - Math.min(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]);
+    for (let i = 0; i < n; i++) pale[i] = paper[i] > PAPER.light * white && Math.abs(paper[i] - wide[i]) < PAPER.step ? 1 : 0;
+    // Print next to its paper (1 is paper), sharpened, and the darkest stroke within 6 pixels.
+    const ratio = y0.map((v, i) => Math.min(1.05, v / Math.max(1, paper[i]))), soft = boxBlur2(ratio, w, h, 1);
+    const share = ratio.map((v, i) => v + 0.8 * (v - soft[i])), deep = slide(ratio, 6, Math.min);
+    const cleaned = new Uint8Array(n), stack = new Int32Array(n), boxes = [];
+    const clean = (pale, tallest) => {
+      const seen = new Uint8Array(n);
+      for (let s = 0; s < n; s++) {
+        if (!pale[s] || seen[s]) continue;
+        let top = 0, x0 = w, x1 = 0, t = h, b = 0, count = 0;
+        stack[top++] = s; seen[s] = 1;
+        const members = [];
+        while (top) {
+          const i = stack[--top], x = i % w, y = (i - x) / w;
+          members.push(i); count++;
+          x0 = Math.min(x0, x); x1 = Math.max(x1, x); t = Math.min(t, y); b = Math.max(b, y);
+          for (const [q, ok] of [[i - 1, x > 0], [i + 1, x < w - 1], [i - w, y > 0], [i + w, y < h - 1]]) if (ok && pale[q] && !seen[q]) { seen[q] = 1; stack[top++] = q; }
+        }
+        const bw = x1 - x0 + 1, bh = b - t + 1;
+        if (bw < PAPER.wide * w || bh < PAPER.tall || bh > tallest * h || cleaned[s] || count < PAPER.fill * bw * bh) continue;
+        const tint = members.map(chroma).sort((a, c) => a - c)[count >> 1];
+        const ink = members.filter(i => y0[i] < PAPER.ink * paper[i]).length / count;
+        if (tint > PAPER.chroma || ink < PAPER.inkMin || ink > PAPER.inkMax) continue;
+        // Gaps inside the box, then its rounded rim and what a notch cut off.
+        const mine = new Uint8Array(n), west = new Int32Array(h).fill(w), east = new Int32Array(h).fill(-1), north = new Int32Array(w).fill(h), south = new Int32Array(w).fill(-1);
+        const span = () => { for (const i of members) {
+          const x = i % w, y = (i - x) / w;
+          mine[i] = 1; west[y] = Math.min(west[y], x); east[y] = Math.max(east[y], x); north[x] = Math.min(north[x], y); south[x] = Math.max(south[x], y);
+        } };
+        const fillGaps = () => { for (let y = 0; y < h; y++) for (let x = west[y]; x <= east[y]; x++) if (!mine[y * w + x] && y >= north[x] && y <= south[x]) { mine[y * w + x] = 1; members.push(y * w + x); } };
+        span();
+        // Printed boxes have straight tops and bottoms with a frame or other print just past them; a pale sky does not.
+        const level = edge => { const v = Array.from(edge.subarray(x0, x1 + 1)).sort((a, c) => a - c), m = v[v.length >> 1]; return v.filter(e => Math.abs(e - m) <= 3).length / v.length; };
+        if (level(north) < PAPER.straight || level(south) < PAPER.straight) continue;
+        const framed = (edge, dir) => { let hit = 0; for (let x = x0; x <= x1; x++) for (let k = 1; k <= PAPER.notch; k++) { const y = edge[x] + dir * k; if (y < 0 || y >= h || Math.abs(y0[y * w + x] - paper[edge[x] * w + x]) > PAPER.frame * white) { hit++; break; } } return hit / bw; };
+        if (framed(north, -1) < PAPER.straight || framed(south, 1) < PAPER.straight) continue;
+        boxes.push({ x: x0, y: t, w: bw, h: bh });
+        fillGaps();
+        for (let grow = 0, from = members; grow < PAPER.notch; grow++) {
+          const next = [];
+          for (const i of from) for (const q of [i - 1, i + 1, i - w, i + w]) {
+            const x = q % w;
+            if (q < 0 || q >= n || mine[q] || x < x0 - 3 || x > x1 + 3 || Math.abs(x - i % w) > 1 || Math.abs(paper[q] - paper[i]) >= 6) continue;
+            // A few pixels freely, further only over blank paper: a frame stops it.
+            if (grow >= 3 && (y0[q] < 0.86 * paper[q] || paper[q] < PAPER.light * white)) continue;
+            mine[q] = 1; next.push(q);
+          }
+          members.push(...next); from = next;
+        }
+        span(); fillGaps();
+        for (const i of members) {
+          if (share[i] < 0.92 && chroma(i) > Math.max(PAPER.mark, tint + 30)) continue;
+          const depth = 1 - deep[i], v = depth > PAPER.faint && share[i] < 1 - PAPER.cut * depth ? Math.min(black, 20) : white;
+          d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
+        }
+        for (const i of members) cleaned[i] = 1;
+      }
+    };
+    clean(pale, PAPER.most);
+    // A long thin dark line is the frame of a box, not print, and ends the
+    // paper; so do rows where the paper is not wide. This finds boxes and title
+    // bars that touch light art. Short lines only count for bars: a row of
+    // small print can look like one.
+    const divide = (from, longest, gap) => {
+      const pale = from.slice(), frame = new Uint8Array(n);
+      for (let y = 1; y < h - 1; y++) for (let x = 0, run = 0; x <= w; x++) {
+        const line = x < w && [-w, 0, w].some(o => y0[y * w + x + o] < PAPER.line * paper[y * w + x]);
+        if (line) run++;
+        else { if (run >= longest) for (let k = x - run; k < x; k++) { pale[y * w + k] = 0; frame[y * w + k] = 1; } run = 0; }
+      }
+      for (let y = 0; y < h; y++) for (let x = 0, run = 0; x <= w; x++) {
+        if (x < w && pale[y * w + x]) run++;
+        else { if (run < PAPER.wide * w) for (let k = x - run; k < x; k++) pale[y * w + k] = 0; run = 0; }
+      }
+      // Rows of print inside a box may have dropped out: close gaps without a frame line.
+      for (let x = 0; x < w; x++) for (let y = 0, last = -1, blocked = false; y < h; y++) {
+        const i = y * w + x;
+        if (frame[i]) blocked = true;
+        if (!pale[i]) continue;
+        if (last >= 0 && !blocked && y - last <= gap) for (let k = last + 1; k < y; k++) pale[k * w + x] = 1;
+        last = y; blocked = false;
+      }
+      return pale;
+    };
+    clean(divide(pale, PAPER.frameRun, PAPER.gap), PAPER.most);
+    clean(divide(pale, PAPER.run, 1), PAPER.bar);
+    return boxes;
+  }
+
   function preparePhoto(img, { crop = 'auto', card, trim = true } = {}) {
     if (crop === 'auto') {
       const straight = card === undefined ? detectCard(img) : card;
@@ -821,7 +944,7 @@
         let trimmed = trim ? trimBorder(straight) : straight;
         if (trimmed.width > trimmed.height) trimmed = rotateCounterclockwise(trimmed);
         const fit = fitToCard(trimmed);
-        return ditherRegion(fit, { x: 0, y: 0, w: fit.width, h: fit.height });
+        return ditherRegion(fit, { x: 0, y: 0, w: fit.width, h: fit.height }, true);
       }
     }
     return ditherRegion(img, cropRect(img));
@@ -1051,5 +1174,5 @@
     } finally { URL.revokeObjectURL(url); }
   }
 
-  window.CDPipeline = { W, H, PALETTE, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, makeCanvas, drawScaled, inspectImage, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, preparePhoto, prepareForOcr, prepareCorner, buildTextCard, rotateCanvas, canvasToPngBytes, bytesToCanvas };
+  window.CDPipeline = { W, H, PALETTE, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, makeCanvas, drawScaled, inspectImage, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, cleanPaper, preparePhoto, prepareForOcr, prepareCorner, buildTextCard, rotateCanvas, canvasToPngBytes, bytesToCanvas };
 })();

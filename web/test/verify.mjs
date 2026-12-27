@@ -545,10 +545,20 @@ const veil = await page.evaluate(() => {
   const mean = (c, x, y, w, h) => { const d = c.getContext('2d').getImageData(x, y, w, h).data; let a = 0; for (let p = 0; p < d.length; p += 4) a += (d[p] + d[p + 1] + d[p + 2]) / 3; return a / (d.length / 4); };
   const clean = face('#0b0b0c'), washed = glare(clean), spot = [60, 300, 50, 200];
   const lifted = cd.evenLight(washed, null), plain = face('#e9e7e0');
-  return { before: mean(washed, ...spot) - mean(clean, ...spot), after: mean(lifted, ...spot) - mean(clean, ...spot), same: cd.evenLight(clean, null) === clean && cd.evenLight(plain, null) === plain };
+  // Panel size: a shaded, noisy text box, and the same shading over art without print.
+  const small = make(300, 400), s = small.getContext('2d'); s.drawImage(clean, 0, 0, 300, 400);
+  const id = s.getImageData(0, 0, 300, 400), d = id.data;
+  let seed = 5; const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let y = 0, p = 0; y < 400; y++) for (let x = 0; x < 300; x++, p += 4) { const m = 1 - 0.35 * x / 300; for (let j = 0; j < 3; j++) d[p + j] = d[p + j] * m + (random() - 0.5) * 14; }
+  const before = d.slice(), boxes = cd.cleanPaper(id);
+  let stray = 0, art = 0;
+  for (let y = 360; y < 376; y++) for (let x = 24; x < 276; x++) if (d[(y * 300 + x) * 4] < 120) stray++;
+  for (let y = 60; y < 230; y++) for (let x = 20; x < 280; x++) if (d[(y * 300 + x) * 4] !== before[(y * 300 + x) * 4]) art++;
+  return { before: mean(washed, ...spot) - mean(clean, ...spot), after: mean(lifted, ...spot) - mean(clean, ...spot), same: cd.evenLight(clean, null) === clean && cd.evenLight(plain, null) === plain, boxes: boxes.length, stray, art };
 });
 check('glare over a black-bordered card is reduced by almost half', veil.before > 60 && veil.after > -10 && veil.after < 0.6 * veil.before, `${veil.before.toFixed(1)} → ${veil.after.toFixed(1)}`);
 check('a card without glare, or without a black border, is left alone', veil.same);
+check('a shaded text box becomes clean paper, art is untouched', veil.boxes >= 1 && veil.stray === 0 && veil.art === 0, JSON.stringify([veil.boxes, veil.stray, veil.art]));
 
 // Live OCR with the vendored Tesseract files on a rendered card-like image.
 const ocrResult = await page.evaluate(async () => {
