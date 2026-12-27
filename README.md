@@ -30,7 +30,7 @@ Both apps' tests assert this contract on their outputs.
 
 Features: game pick (MTG / SWU / Other), live camera with a 3:4 alignment frame
 (camera-app and photo-library fallbacks), auto-crop (find the card, straighten it,
-trim a black border), glare and blur warnings, on-device OCR
+trim a black border) with draggable corner handles, glare and blur warnings, on-device OCR
 (Tesseract.js, English, vendored so it works offline), editable name / type /
 game text / P/T, correction memory keyed by card name, encrypted local library
 (IndexedDB + AES-GCM, non-extractable key), search and recents, two-photo text-only
@@ -42,17 +42,19 @@ offline support.
 
 `preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**:
 
-1. `detectCard` downscales to ~480 px, takes the median color of the outer 4% as
-   the background, masks pixels that differ from it, cleans the mask (3×3 open and
-   close), and keeps the largest connected component. Its corners are the extremes
-   of x+y and x−y. It is accepted only if it is at least 15% of the frame, does not
-   touch the frame edge, is convex, and has a long/short ratio between 1.15 and
-   1.65. A landscape match is also rejected when three or more other marks sit
-   around it (that is the art box of a card filling the frame, not a card on a
-   table). The photo is then perspective-warped to a straight 900 × 1200 card, or
-   1200 × 900 for a landscape card (SWU leaders and bases).
+1. `findCardQuad` works on a ~480 px copy, lightly blurred. It fits the background as a
+   flat color plane to the outer 5% of the photo, so uneven light does not read as a
+   card, and tries several color distances from it, strict to loose, so a black-framed
+   card still separates from a dark table. For each one it takes the largest connected
+   shape, fits a straight line to each side and intersects them. The result counts as
+   **sure** only if it is at least 12% of the frame, has a long/short ratio between
+   1.22 and 1.62 and little skew, the shape's edge really runs along all four lines,
+   and no text or box stands out just outside it (that would mean it is only part of a
+   card). The largest sure result wins. Anything else is not cropped, only offered as
+   a starting point for the corner handles. `detectCard` then warps a sure result to a
+   straight 900 × 1200 card, or 1200 × 900 for a landscape card (SWU leaders and bases).
 2. `trimBorder` removes a solid dark frame (rows/columns ≥ 92% with luminance < 64),
-   at most 12% per side, nothing if under 1.5% (borderless cards), and gives back a
+   at most 7% per side, nothing if under 1.5% (borderless cards), and gives back a
    1.5% margin so art that bleeds into the frame is kept. A landscape card is then
    turned 90° counterclockwise, so it is upright on a landscape badge after the
    Rotate 90° export.
@@ -64,8 +66,13 @@ offline support.
    inks, every second row right to left. The Flutter app runs the same conversion;
    a shared fixture hash in both test suites keeps them equal.
 
-If no card is found, the photo is center-cropped as before. The review screen has a
-**Crop: Auto / Full frame** control; Auto is the default when a card was found.
+If no card is found with clean edges, the photo is center-cropped. The review screen has
+a **Crop: Auto / Full frame / Corners** control; Auto is the default when a card was
+found. **Corners** shows the photo with four handles to drag onto the card's corners (or
+nudge with the arrow keys; Shift moves further), with a magnifier while dragging. The
+card is straightened from exactly those corners, without the border trim, and its text
+is read again; fields you typed in are kept. The editor's copy of the photo stays in
+memory only until the review ends (save, retake or back) and is never stored.
 OCR reads the straightened card when there is one. Detection is written from
 scratch (no OpenCV). The Flutter app still center-crops.
 

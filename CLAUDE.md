@@ -52,7 +52,7 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 ## Commands
 
 ```sh
-cd web && npm install && npm test      # 74 checks: contract, auto-crop, panel conversion, calibration, storage, OCR parse + P/T, copy merge, live OCR, UI flows
+cd web && npm install && npm test      # 88 checks: contract, auto-crop, crop safety, corner editor, panel conversion, calibration, storage, OCR parse + P/T, copy merge, live OCR, UI flows
 cd web && npm run serve                 # http://localhost:8080
 cd web && npm run icons                 # regenerate icons/ with headless Chromium
 ```
@@ -64,8 +64,21 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
 
 - Photo pipeline: `detectCard` → `trimBorder` → `fitToCard` → resize + `convertForPanel`, with
   the center crop as fallback and as the review screen's "Full frame" option. The
-  detector is from scratch (no OpenCV); its thresholds are in `DETECT` / `TRIM`.
-  Landscape cards warp to 1200×900, trim, then turn counterclockwise to portrait.
+  detector is from scratch (no OpenCV); its thresholds are in `DETECT` / `TRIM`, tested
+  as a set: do not retune them casually.
+- `findCardQuad` fits the background as a color plane per channel (`fitBackground`), then
+  tries color steps from strict to loose, so a black frame still separates from a dark
+  table. For each step it fits one straight line per side of the largest blob
+  (`blobQuad`) and checks size, shape and that the blob's edge really runs along each
+  line (`gradeQuad`), and that nothing else stands out just outside (`strayShare`). The
+  largest shape that passes is returned with `sure: true`. `sure: false` is only a
+  starting point for the corner handles, never a crop: `detectCard` returns null for it.
+- Corners editor (review screen, `data-crop="manual"`): four handles, dragged or nudged
+  with the arrow keys; `straightenCard` warps from them. A manual crop skips the border
+  trim (`preparePhoto` `trim: false`): what the user marks is exactly what is used. The
+  editor's copy of the photo lives in memory only until the review ends; every exit
+  from the review must go through `endReview()`, which drops it and clears the canvases.
+- Landscape cards warp to 1200×900, trim, then turn counterclockwise to portrait.
   Only the web app does this; mobile still center-crops.
 - Copy Card is two scans plus a review (`copystep` screen for steps 1–2, `copy` for
   step 3). `mergeCopy` applies the except clause through `copyPatterns`, one small
