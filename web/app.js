@@ -4,9 +4,9 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '0.4.1';
+  const APP_VERSION = '0.6.0';
 
-  const { PALETTE, buildTextCard, bytesToCanvas, canvasToPngBytes, detectCard, ditherFourColors, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, trimBorder } = window.CDPipeline;
+  const { INKS, PALETTE, buildTestPattern, buildTextCard, bytesToCanvas, canvasToPngBytes, convertForPanel, detectCard, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, measureInks, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, straightenCard, trimBorder } = window.CDPipeline;
   const { copyPatterns, exceptClause, mergeCopy, mergeDraft, ocr, parseOcrText } = window.CDOcr;
   const { initStorage, repo, store } = window.CDStorage;
 
@@ -256,13 +256,15 @@
     toast('Processing photo…', 8000);
     try {
       const quality = inspectImage(source);
-      const card = detectCard(source);
-      // Both crops are made now so the original photo can be dropped right away.
-      const outputs = { full: preparePhoto(source, { crop: 'full' }), auto: card ? preparePhoto(source, { card }) : null };
+      const found = findCardQuad(source);
+      const card = detectCard(source, found);
+      // Both crops are made now; the corner editor keeps its own copy of the
+      // photo in memory until this review ends. Nothing is stored.
+      const outputs = { full: preparePhoto(source, { crop: 'full' }), auto: card ? preparePhoto(source, { card }) : null, manual: null };
       // OCR reads the straightened card when there is one.
       const ocrCanvas = prepareForOcr(card || source);
       const ocrCorner = card && card.height > card.width ? prepareCorner(card) : null; // P/T sits bottom-right on portrait cards
-      state.review = { outputs, crop: card ? 'auto' : 'full', warnings: quality.warnings, ocrCanvas, ocrCorner };
+      state.review = { outputs, crop: card ? 'auto' : 'full', warnings: quality.warnings, ocrCanvas, ocrCorner, edit: cornerSetup(source, found), autoText: {} };
       $('toast').hidden = true;
       openReview();
     } catch (e) {
@@ -276,14 +278,20 @@
     const { outputs, crop } = state.review;
     for (const b of document.querySelectorAll('[data-crop]')) b.setAttribute('aria-pressed', String(b.dataset.crop === crop));
     $('btn-crop-auto').disabled = !outputs.auto;
-    $('crop-note').textContent = outputs.auto ? 'Card found and straightened.' : 'No card edge found, so this is the full frame.';
-    $('review-canvas').getContext('2d').drawImage(reviewCanvas(), 0, 0);
+    $('crop-note').textContent = crop === 'manual' ? 'Cropped to your corners.'
+      : crop === 'auto' ? 'Card found and straightened. If an edge is off, tap Corners.'
+      : outputs.auto ? 'This is the full frame.'
+      : 'No clear card edge found, so this is the full frame. Tap Corners to mark the card yourself.';
+    $('corner-editor').hidden = crop !== 'manual';
+    if (reviewCanvas()) $('review-canvas').getContext('2d').drawImage(reviewCanvas(), 0, 0);
   }
   for (const b of document.querySelectorAll('[data-crop]')) {
     b.addEventListener('click', () => {
       if (!state.review || b.disabled) return;
       state.review.crop = b.dataset.crop;
+      $('btn-confirm').disabled = false;
       drawReview();
+      if (b.dataset.crop === 'manual') openCornerEditor();
     });
   }
 
@@ -301,11 +309,156 @@
     $('f-name').value = ''; $('f-type').value = ''; $('f-rules').value = ''; $('f-pt').value = '';
     show('review', 'Review');
     const { ocrCanvas, ocrCorner } = state.review;
-    runOcr(ocrCanvas, ocrCorner, '', parsed => {
-      if (state.review) state.review.ocrCanvas = state.review.ocrCorner = null;
-      return fillFields(parsed, { name: 'f-name', typeLine: 'f-type', rulesText: 'f-rules', pt: 'f-pt' });
+    state.review.ocrCanvas = state.review.ocrCorner = null;
+    $('btn-confirm').disabled = false;
+    readReviewText(ocrCanvas, ocrCorner);
+  }
+
+  // Read the card text into the review fields. On a second reading, a field
+  // still holding the first reading is replaced; anything the user typed stays.
+  const REVIEW_FIELDS = { name: 'f-name', typeLine: 'f-type', rulesText: 'f-rules', pt: 'f-pt' };
+  function readReviewText(ocrCanvas, ocrCorner) {
+    const review = state.review;
+    runOcr(ocrCanvas, ocrCorner, '', async parsed => {
+      if (state.review !== review) return;
+      for (const id of Object.values(REVIEW_FIELDS)) if (review.autoText[id] !== undefined && $(id).value === review.autoText[id]) $(id).value = '';
+      await fillFields(parsed, REVIEW_FIELDS);
+      for (const id of Object.values(REVIEW_FIELDS)) review.autoText[id] = $(id).value;
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Corner editor (review screen): the photo with four handles the user can
+  // drag or nudge with the arrow keys. What they mark is exactly what is used.
+  // ---------------------------------------------------------------------------
+  const EDIT_MAX = 2000, LOUPE = 3;
+  const handles = [...document.querySelectorAll('.corner')]; // top left, top right, bottom right, bottom left
+
+  // A working copy of the photo for the editor and where its handles start.
+  function cornerSetup(source, found) {
+    const iw = source.naturalWidth || source.width, ih = source.naturalHeight || source.height;
+    const scale = Math.min(1, EDIT_MAX / Math.max(iw, ih));
+    const w = Math.max(1, Math.round(iw * scale)), h = Math.max(1, Math.round(ih * scale));
+    const photo = drawScaled(source, 0, 0, iw, ih, w, h);
+    const clamp = (v, max) => Math.min(max, Math.max(0, v));
+    let corners;
+    if (found) corners = found.corners.map(([x, y]) => [clamp(x * scale, w), clamp(y * scale, h)]);
+    else { // a centered card shape
+      const ch = Math.min(h * 0.8, w * 0.8 * 88 / 63), cw = ch * 63 / 88, x = (w - cw) / 2, y = (h - ch) / 2;
+      corners = [[x, y], [x + cw, y], [x + cw, y + ch], [x, y + ch]];
+    }
+    return { photo, corners };
+  }
+
+  function placeHandles() {
+    const { photo, corners } = state.review.edit;
+    handles.forEach((el, i) => { el.style.left = corners[i][0] / photo.width * 100 + '%'; el.style.top = corners[i][1] / photo.height * 100 + '%'; });
+    $('corner-lines').setAttribute('viewBox', `0 0 ${photo.width} ${photo.height}`);
+    $('corner-shape').setAttribute('points', corners.map(c => c.join(',')).join(' '));
+  }
+
+  // Magnified view of the spot under the finger, on the side away from it.
+  function drawLoupe(i) {
+    const loupe = $('corner-loupe'), { photo, corners } = state.review.edit;
+    if (i === null) { loupe.hidden = true; return; }
+    const [x, y] = corners[i], g = loupe.getContext('2d'), size = loupe.width;
+    const view = $('corner-photo').getBoundingClientRect().width || photo.width;
+    const span = size / LOUPE * (photo.width / view);
+    g.clearRect(0, 0, size, size);
+    g.drawImage(photo, x - span / 2, y - span / 2, span, span, 0, 0, size, size);
+    g.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent');
+    g.lineWidth = 2;
+    g.beginPath(); g.moveTo(size / 2, 0); g.lineTo(size / 2, size); g.moveTo(0, size / 2); g.lineTo(size, size / 2); g.stroke();
+    loupe.classList.toggle('right', x < photo.width / 2);
+    loupe.hidden = false;
+  }
+
+  function moveCorner(i, x, y) {
+    const { photo, corners } = state.review.edit;
+    corners[i] = [Math.min(photo.width, Math.max(0, x)), Math.min(photo.height, Math.max(0, y))];
+    placeHandles();
+  }
+
+  // Straighten from the current corners, redraw the preview, then read the text again.
+  let cornerTimer;
+  function applyCorners() {
+    const review = state.review;
+    if (!review) return;
+    const card = straightenCard(review.edit.photo, review.edit.corners);
+    $('corner-note').textContent = card ? 'Drag each handle onto a corner of the card.' : 'Those corners cross or are too close together. Drag them apart.';
+    $('btn-confirm').disabled = !card;
+    if (!card) { review.outputs.manual = null; return; }
+    review.outputs.manual = preparePhoto(review.edit.photo, { card, trim: false });
+    drawReview();
+    clearTimeout(cornerTimer);
+    cornerTimer = setTimeout(() => {
+      if (state.review !== review || review.crop !== 'manual') return;
+      readReviewText(prepareForOcr(card), card.height > card.width ? prepareCorner(card) : null);
+    }, 900);
+  }
+
+  function openCornerEditor() {
+    const { photo } = state.review.edit, view = $('corner-photo');
+    if (view.width !== photo.width || view.height !== photo.height || !state.review.editorDrawn) {
+      view.width = photo.width; view.height = photo.height;
+      view.getContext('2d').drawImage(photo, 0, 0);
+      state.review.editorDrawn = true;
+    }
+    placeHandles();
+    if (!state.review.outputs.manual) applyCorners();
+  }
+
+  // Drop the review and every copy of the photo, the editor's canvases included.
+  function endReview() {
+    state.review = null;
+    clearTimeout(cornerTimer);
+    $('corner-photo').width = $('corner-photo').height = 0;
+    const loupe = $('corner-loupe');
+    loupe.getContext('2d').clearRect(0, 0, loupe.width, loupe.height);
+    loupe.hidden = true;
+  }
+
+  handles.forEach((el, i) => {
+    let grab = null;
+    el.addEventListener('pointerdown', e => {
+      if (!state.review) return;
+      e.preventDefault(); el.focus();
+      const box = $('corner-photo').getBoundingClientRect(), { photo, corners } = state.review.edit;
+      const k = photo.width / box.width;
+      grab = { k, x: corners[i][0] - e.clientX * k, y: corners[i][1] - e.clientY * k };
+      el.setPointerCapture(e.pointerId);
+      drawLoupe(i);
+    });
+    el.addEventListener('pointermove', e => {
+      if (!grab || !state.review) return;
+      moveCorner(i, grab.x + e.clientX * grab.k, grab.y + e.clientY * grab.k);
+      drawLoupe(i);
+    });
+    const release = () => {
+      if (!grab) return;
+      grab = null;
+      if (state.review) { drawLoupe(null); applyCorners(); }
+    };
+    el.addEventListener('pointerup', release);
+    el.addEventListener('pointercancel', release);
+    el.addEventListener('keydown', e => {
+      const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (!step || !state.review) return;
+      e.preventDefault();
+      const { photo, corners } = state.review.edit, size = photo.width * (e.shiftKey ? 0.01 : 0.002);
+      moveCorner(i, corners[i][0] + step[0] * size, corners[i][1] + step[1] * size);
+      applyCorners();
+    });
+  });
+
+  // Swap opposite corners: the card comes out the other way up.
+  $('btn-corner-flip').addEventListener('click', () => {
+    if (!state.review) return;
+    const c = state.review.edit.corners;
+    state.review.edit.corners = [c[2], c[3], c[0], c[1]];
+    placeHandles();
+    applyCorners();
+  });
 
   // Fill empty fields from OCR, preferring an earlier correction for that name.
   async function fillFields(parsed, ids) {
@@ -363,7 +516,7 @@
 
   $('btn-retake').addEventListener('click', () => {
     state.ocrJob++;
-    state.review = null;
+    endReview();
     openCamera();
   });
 
@@ -376,7 +529,7 @@
       const name = $('f-name').value, typeLine = $('f-type').value, rulesText = $('f-rules').value, pt = $('f-pt').value;
       const record = await repo.save({ game: state.game, name, typeLine, rulesText, pt, pngBytes });
       await repo.saveCorrection(state.game, record.name, { name: record.name, typeLine: record.typeLine, rulesText: record.rulesText, pt: record.pt });
-      state.review = null;
+      endReview();
       toast(store.mode === 'memory' ? 'Saved for this visit only. This browser blocks storage.' : 'Saved.');
       openFinal(record);
     } catch (e) {
@@ -585,7 +738,7 @@
         if (state.copy && state.copy.scanning) { state.copy.scanning = false; openCopyStep(state.copy.step); }
         else openLibrary(state.game);
         break;
-      case 'review': state.ocrJob++; state.review = null; openLibrary(state.game); break;
+      case 'review': state.ocrJob++; endReview(); openLibrary(state.game); break;
       case 'copystep':
         state.ocrJob++;
         if (state.copy && state.copy.step === 2) { readCopyStep(); $('cs-ocr-status').hidden = true; openCopyStep(1); }
@@ -616,5 +769,5 @@
   }
 
   // Exposed for the verification script only.
-  window.__cardDisplay = { ditherFourColors, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
+  window.__cardDisplay = { INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
 })();

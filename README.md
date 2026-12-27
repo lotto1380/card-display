@@ -8,7 +8,7 @@ Two apps share one output contract:
 | Folder    | What it is                                                           | Runs on                     |
 |-----------|----------------------------------------------------------------------|-----------------------------|
 | `web/`    | Web app (PWA). No build step. Deploys to GitHub Pages automatically. | Any phone browser, installable |
-| `mobile/` | Flutter app, v0.2.0.                                                 | Android, iPhone (Mac needed to build iOS) |
+| `mobile/` | Flutter app, v0.3.0.                                                 | Android, iPhone (Mac needed to build iOS) |
 
 Nothing in either app fetches, bundles, or links to card images or card text from
 anywhere. The only images are the ones the user photographs. Text recognition
@@ -19,7 +19,8 @@ runs on the device.
 - Portrait **300 × 400**, opaque RGB PNG.
 - Only four exact colors: black `(0,0,0)`, white `(255,255,255)`, red `(255,0,0)`, yellow `(255,255,0)`.
 - Photos: detect the card → straighten → trim black border → cover-fit 3:4 (fallback:
-  center-crop) → resize → Floyd–Steinberg dither.
+  center-crop) → resize → convert for the panel (levels, lift, sharpen, ink shares,
+  then serpentine Floyd–Steinberg).
 - Copy Card (text only): rendered, then every pixel snapped to the nearest palette color.
 - Optional rotated export, 400 × 300, for a landscape display.
 
@@ -29,7 +30,7 @@ Both apps' tests assert this contract on their outputs.
 
 Features: game pick (MTG / SWU / Other), live camera with a 3:4 alignment frame
 (camera-app and photo-library fallbacks), auto-crop (find the card, straighten it,
-trim a black border), glare and blur warnings, on-device OCR
+trim a black border) with draggable corner handles, glare and blur warnings, on-device OCR
 (Tesseract.js, English, vendored so it works offline), editable name / type /
 game text / P/T, correction memory keyed by card name, encrypted local library
 (IndexedDB + AES-GCM, non-extractable key), search and recents, two-photo text-only
@@ -39,28 +40,39 @@ offline support.
 
 ### Photo pipeline
 
-`preparePhoto` in `pipeline.js` runs **detect → trim → fit → dither**:
+`preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**:
 
-1. `detectCard` downscales to ~480 px, takes the median color of the outer 4% as
-   the background, masks pixels that differ from it, cleans the mask (3×3 open and
-   close), and keeps the largest connected component. Its corners are the extremes
-   of x+y and x−y. It is accepted only if it is at least 15% of the frame, does not
-   touch the frame edge, is convex, and has a long/short ratio between 1.15 and
-   1.65. A landscape match is also rejected when three or more other marks sit
-   around it (that is the art box of a card filling the frame, not a card on a
-   table). The photo is then perspective-warped to a straight 900 × 1200 card, or
-   1200 × 900 for a landscape card (SWU leaders and bases).
+1. `findCardQuad` works on a ~480 px copy, lightly blurred. It fits the background as a
+   flat color plane to the outer 5% of the photo, so uneven light does not read as a
+   card, and tries several color distances from it, strict to loose, so a black-framed
+   card still separates from a dark table. For each one it takes the largest connected
+   shape, fits a straight line to each side and intersects them. The result counts as
+   **sure** only if it is at least 12% of the frame, has a long/short ratio between
+   1.22 and 1.62 and little skew, the shape's edge really runs along all four lines,
+   and no text or box stands out just outside it (that would mean it is only part of a
+   card). The largest sure result wins. Anything else is not cropped, only offered as
+   a starting point for the corner handles. `detectCard` then warps a sure result to a
+   straight 900 × 1200 card, or 1200 × 900 for a landscape card (SWU leaders and bases).
 2. `trimBorder` removes a solid dark frame (rows/columns ≥ 92% with luminance < 64),
-   at most 12% per side, nothing if under 1.5% (borderless cards), and gives back a
+   at most 7% per side, nothing if under 1.5% (borderless cards), and gives back a
    1.5% margin so art that bleeds into the frame is kept. A landscape card is then
    turned 90° counterclockwise, so it is upright on a landscape badge after the
    Rotate 90° export.
 3. `fitToCard` crops the long axis to 3:4 by at most 4%; any remaining mismatch is
    letterboxed in white, never stretched.
-4. Resize to 300 × 400 and Floyd–Steinberg dither (unchanged).
+4. Resize to 300 × 400, then `convertForPanel`: stretch the photo's black and white
+   points, lift dark art, sharpen lightness, split each pixel into shares of the
+   panel's inks (ignoring faint color casts), and Floyd–Steinberg dither against the
+   inks, every second row right to left. The Flutter app runs the same conversion;
+   a shared fixture hash in both test suites keeps them equal.
 
-If no card is found, the photo is center-cropped as before. The review screen has a
-**Crop: Auto / Full frame** control; Auto is the default when a card was found.
+If no card is found with clean edges, the photo is center-cropped. The review screen has
+a **Crop: Auto / Full frame / Corners** control; Auto is the default when a card was
+found. **Corners** shows the photo with four handles to drag onto the card's corners (or
+nudge with the arrow keys; Shift moves further), with a magnifier while dragging. The
+card is straightened from exactly those corners, without the border trim, and its text
+is read again; fields you typed in are kept. The editor's copy of the photo stays in
+memory only until the review ends (save, retake or back) and is never stored.
 OCR reads the straightened card when there is one. Detection is written from
 scratch (no OpenCV). The Flutter app still center-crops.
 
@@ -84,6 +96,15 @@ from a short last line where the slash was misread (`212` → `2/2`, `10110` →
 `10/10`). When a card was detected, a second single-line pass reads the
 bottom-right corner (bottom 12%, right 35%, 2×) and its P/T wins.
 These are optional record fields, so the IndexedDB version is unchanged.
+
+### Calibrate the display
+
+`calibrate.html` is a standalone page, not linked from the app. It downloads a
+400 × 300 test pattern, and measures the display's real red and yellow from a photo
+of that pattern: tap the four corners of the screen area, starting at the small white
+square and going clockwise. The result is an `INKS` line for `pipeline.js` (use the
+same numbers for the Dart defaults, and update the fixture hash in both test suites).
+Nothing is stored or uploaded.
 
 ### Run locally
 
@@ -114,7 +135,8 @@ is created with OEM 1 (LSTM only), which is why only the LSTM cores are shipped.
 
 1. Final screen → **Send to EZ Sign app** (share sheet) or **Download PNG**. On a
    phone you can also press and hold the image and save it to Photos.
-2. Open the Santek EZ Sign app and choose the image.
+2. Open the Santek EZ Sign app and choose the image. Preview with **Pure Color**, not
+   Dithering: the image is already converted.
 3. Hold the phone on the display until it refreshes.
 
 Direct NFC transfer from the browser is not possible: the display uses ISO-DEP

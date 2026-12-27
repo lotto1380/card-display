@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Calibrate the display</title>
+  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    main .col { gap: 32px; }
+    .group { display: grid; gap: 14px; }
+    .stage { position: relative; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; cursor: crosshair; }
+    .stage canvas { display: block; width: 100%; height: auto; }
+    .dot {
+      position: absolute; width: 24px; height: 24px; transform: translate(-50%, -50%);
+      display: grid; place-items: center; border-radius: 50%; border: 2px solid var(--accent-fg);
+      background: var(--accent); color: var(--accent-fg); font-size: 12px; font-weight: 600;
+      opacity: 0.8; pointer-events: none;
+    }
+    .result { user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+
+<header class="topbar">
+  <h1>Calibrate the display</h1>
+</header>
+
+<main>
+  <div class="col">
+    <section class="group">
+      <h2>Download the test pattern</h2>
+      <button class="btn primary block" id="btn-pattern" type="button">Download the test pattern</button>
+      <p class="small muted">Send it to the display with EZ Sign in Pure Color mode. The striped row must look even. Blotches or broken lines mean the app is converting the image a second time.</p>
+    </section>
+
+    <section class="group">
+      <h2>Measure the display</h2>
+      <p class="small muted">Photograph the display while it shows the pattern, in bright, even light. The photo stays on this device and is not saved.</p>
+      <button class="btn block" id="btn-photo" type="button">Choose a photo</button>
+      <input type="file" id="file-photo" accept="image/*" hidden>
+      <div class="group" id="measure" hidden>
+        <p class="small" id="tap-hint" role="status"></p>
+        <div class="stage" id="stage"></div>
+        <button class="btn block" id="btn-undo" type="button">Undo last corner</button>
+      </div>
+      <div class="note" id="result" hidden>
+        <strong>Measured inks</strong>
+        <p class="mono result" id="result-inks"></p>
+        <p>Contrast: <span class="mono" id="result-contrast"></span></p>
+      </div>
+      <div class="warn" id="error" role="alert" hidden></div>
+    </section>
+  </div>
+</main>
+
+<script src="pipeline.js"></script>
+<script>
+(() => {
+  'use strict';
+  const { buildTestPattern, canvasToPngBytes, makeCanvas, measureInks } = window.CDPipeline;
+  const $ = id => document.getElementById(id);
+  const CORNERS = ['the corner of the screen area with the small white square', 'the next corner, going clockwise', 'the third corner, going clockwise', 'the last corner'];
+
+  $('btn-pattern').addEventListener('click', async () => {
+    const url = URL.createObjectURL(new Blob([await canvasToPngBytes(buildTestPattern())], { type: 'image/png' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = 'test-pattern_400x300.png';
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
+
+  let photo = null, corners = []; // corners in photo pixels
+
+  function showError(message) {
+    $('error').textContent = message;
+    $('error').hidden = !message;
+  }
+
+  function render() {
+    $('measure').hidden = !photo;
+    $('result').hidden = true;
+    showError('');
+    if (!photo) return;
+    $('stage').replaceChildren(photo, ...corners.map(([x, y], i) => {
+      const dot = document.createElement('span');
+      dot.className = 'dot'; dot.textContent = i + 1;
+      dot.style.left = `${x / photo.width * 100}%`; dot.style.top = `${y / photo.height * 100}%`;
+      return dot;
+    }));
+    $('btn-undo').disabled = !corners.length;
+    $('tap-hint').textContent = corners.length < 4
+      ? `Tap ${CORNERS[corners.length]} (${corners.length + 1} of 4).`
+      : 'All four corners are set. Undo to change one.';
+    if (corners.length < 4) return;
+    try {
+      const { red, yellow, contrast } = measureInks(photo, corners);
+      $('result-inks').textContent = `const INKS = { red: [${red.join(', ')}], yellow: [${yellow.join(', ')}] };`;
+      $('result-contrast').textContent = contrast;
+      $('result').hidden = false;
+    } catch (e) { showError(e.message); }
+  }
+
+  $('btn-photo').addEventListener('click', () => $('file-photo').click());
+  $('file-photo').addEventListener('change', async event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    photo = null; corners = [];
+    render();
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      // Natural size after decode, so the phone's rotation is applied.
+      const c = makeCanvas(img.naturalWidth, img.naturalHeight);
+      c.getContext('2d').drawImage(img, 0, 0);
+      photo = c;
+      render();
+    } catch (e) { showError('That photo could not be read. Choose another one.'); }
+    finally { URL.revokeObjectURL(url); }
+  });
+
+  $('stage').addEventListener('click', event => {
+    if (!photo || corners.length >= 4) return;
+    const box = photo.getBoundingClientRect();
+    corners.push([(event.clientX - box.left) * photo.width / box.width, (event.clientY - box.top) * photo.height / box.height]);
+    render();
+  });
+  $('btn-undo').addEventListener('click', () => { corners.pop(); render(); });
+})();
+</script>
+</body>
+</html>

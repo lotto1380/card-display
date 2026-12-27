@@ -43,7 +43,7 @@ class SettingsScreen extends StatelessWidget {
           Divider(),
           AboutListTile(
             applicationName: 'Card Display',
-            applicationVersion: '0.2.0 mobile MVP',
+            applicationVersion: '0.3.0 mobile MVP',
             applicationLegalese: 'User-captured physical cards only. No preloaded card database.',
           ),
         ],
