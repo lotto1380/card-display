@@ -523,6 +523,33 @@ check('an art band is never taken for a sideways card', safety.band.every(Boolea
 check('marked corners give a 900×1200 card and a 300×400 image', safety.manual.join() === '900,1200,300,400', safety.manual.join());
 check('crossed corners are refused', safety.crossed);
 
+const veil = await page.evaluate(() => {
+  const cd = window.__cardDisplay, make = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+  const face = border => {
+    const c = make(900, 1200), g = c.getContext('2d');
+    g.fillStyle = border; g.fillRect(0, 0, 900, 1200);
+    g.fillStyle = '#e6e3da'; g.fillRect(45, 45, 810, 80); g.fillRect(45, 740, 810, 400);
+    g.fillStyle = '#23402c'; g.fillRect(45, 135, 810, 595);
+    g.fillStyle = '#a03a22'; g.fillRect(120, 260, 260, 300); g.fillStyle = '#101418'; g.fillRect(480, 200, 300, 420);
+    g.fillStyle = '#141414'; g.font = '600 44px Arial'; g.fillText('Invented Keeper', 70, 102); g.font = '34px Arial';
+    for (let i = 0; i < 5; i++) g.fillText('Synthetic rules text for this check, line ' + (i + 1), 70, 820 + i * 62);
+    return c;
+  };
+  const glare = c => {
+    const o = make(900, 1200), g = o.getContext('2d'); g.drawImage(c, 0, 0);
+    const id = g.getImageData(0, 0, 900, 1200), d = id.data;
+    for (let y = 0, p = 0; y < 1200; y++) for (let x = 0; x < 900; x++, p += 4) { const a = 120 * Math.exp(-(((x - 60) / 420) ** 2) - (((y - 420) / 420) ** 2)); for (let j = 0; j < 3; j++) d[p + j] += a; }
+    g.putImageData(id, 0, 0);
+    return o;
+  };
+  const mean = (c, x, y, w, h) => { const d = c.getContext('2d').getImageData(x, y, w, h).data; let a = 0; for (let p = 0; p < d.length; p += 4) a += (d[p] + d[p + 1] + d[p + 2]) / 3; return a / (d.length / 4); };
+  const clean = face('#0b0b0c'), washed = glare(clean), spot = [60, 300, 50, 200];
+  const lifted = cd.evenLight(washed, null), plain = face('#e9e7e0');
+  return { before: mean(washed, ...spot) - mean(clean, ...spot), after: mean(lifted, ...spot) - mean(clean, ...spot), same: cd.evenLight(clean, null) === clean && cd.evenLight(plain, null) === plain };
+});
+check('glare over a black-bordered card is reduced by almost half', veil.before > 60 && veil.after > -10 && veil.after < 0.6 * veil.before, `${veil.before.toFixed(1)} → ${veil.after.toFixed(1)}`);
+check('a card without glare, or without a black border, is left alone', veil.same);
+
 // Live OCR with the vendored Tesseract files on a rendered card-like image.
 const ocrResult = await page.evaluate(async () => {
   const cd = window.__cardDisplay;
