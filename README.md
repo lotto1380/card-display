@@ -22,7 +22,7 @@ runs on the device.
   center-crop) → resize → convert for the panel (levels, lift, sharpen, ink shares,
   then serpentine Floyd–Steinberg).
 - Copy Card (text only): rendered, then every pixel snapped to the nearest palette color.
-- Optional rotated export, 400 × 300, for a landscape display.
+- Optional rotated export, 400 × 300, for a display that EZ Sign shows wider than tall.
 
 Both apps' tests assert this contract on their outputs.
 
@@ -30,17 +30,21 @@ Both apps' tests assert this contract on their outputs.
 
 Features: game pick (MTG / SWU / Other), live camera with a 3:4 alignment frame
 (camera-app and photo-library fallbacks), auto-crop (find the card, straighten it,
-trim a black border) with draggable corner handles, glare and blur warnings, on-device OCR
+trim a black border) with draggable corner handles, uneven light evened out, an optional
+second photo that removes glare, glare, shadow and blur warnings, on-device OCR
 (Tesseract.js, English, vendored so it works offline), editable name / type /
 game text / P/T, correction memory keyed by card name, encrypted local library
 (IndexedDB + AES-GCM, non-extractable key), search and recents, two-photo text-only
-Copy Card, Send-to-app (Web Share) and Download export, rotate for landscape
-(on by default, choice remembered), smooth library thumbnails, installable PWA with
+Copy Card, Send-to-app (Web Share) and Download export, upright by default with an
+optional 90° turn (asked once, choice remembered), smooth library thumbnails, installable PWA with
 offline support.
 
 ### Photo pipeline
 
-`preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**:
+`preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**. Between detecting
+and trimming, `light.js` evens out the light: it reads how the light falls from the surface
+around the card (plain white paper works best), so the art itself is never touched by
+mistake, and fills glare in from a second photo when the user adds one:
 
 1. `findCardQuad` works on a ~480 px copy, lightly blurred. It fits the background as a
    flat color plane to the outer 5% of the photo, so uneven light does not read as a
@@ -100,7 +104,7 @@ These are optional record fields, so the IndexedDB version is unchanged.
 ### Calibrate the display
 
 `calibrate.html` is a standalone page, not linked from the app. It downloads a
-400 × 300 test pattern, and measures the display's real red and yellow from a photo
+test pattern, upright (300 × 400) or sideways (400 × 300), and measures the display's real red and yellow from a photo
 of that pattern: tap the four corners of the screen area, starting at the small white
 square and going clockwise. The result is an `INKS` line for `pipeline.js` (use the
 same numbers for the Dart defaults, and update the fixture hash in both test suites).

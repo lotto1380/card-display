@@ -19,7 +19,7 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 
 - Portrait 300 × 400, opaque RGB PNG.
 - Only four exact colors: (0,0,0), (255,255,255), (255,0,0), (255,255,0).
-- Photos: detect the card → straighten → trim black border → cover-fit 3:4
+- Photos: detect the card → straighten → even out the light (web only) → trim black border → cover-fit 3:4
   (fallback: center-crop) → resize → `convertForPanel`: levels (the photo's own
   black and white points) → lift dark art → sharpen lightness → split each pixel
   into ink shares (white, red, yellow, rest black) → serpentine Floyd–Steinberg
@@ -27,7 +27,8 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
   weighted squared distance; every second row right to left). Constants are in
   `TUNE`; do not retune them casually.
 - Copy Card (text only): rendered, then every pixel snapped to nearest palette color.
-- Optional rotated export 400 × 300 for a landscape display.
+- Images go out upright, 300 × 400, by default. Optional rotated export 400 × 300 for a display
+  that EZ Sign shows wider than tall. The direction must match EZ Sign: it shrinks the other one.
 - `convertForPanel` in `web/pipeline.js` and in
   `mobile/lib/src/services/image_processor.dart` must stay equivalent: same
   constants, same order of operations, doubles throughout. Both test suites pin
@@ -36,10 +37,11 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 ## Layout
 
 - `web/` — the web app. Vanilla HTML/CSS/JS, no build step, no framework.
-  `index.html`, `styles.css`, four plain scripts loaded in this order (no
+  `index.html`, `styles.css`, five plain scripts loaded in this order (no
   bundler, no modules, each an IIFE that sets one namespace on `window`):
   `pipeline.js` (`CDPipeline`: panel conversion, detect, trim, fit, OCR image
-  prep, text card, calibration), `ocr.js` (`CDOcr`: Tesseract wrapper, `parseOcrText`, `mergeCopy`),
+  prep, text card, calibration), `light.js` (`CDLight`: even light, second photo, light and
+  blur warnings), `ocr.js` (`CDOcr`: Tesseract wrapper, `parseOcrText`, `mergeCopy`),
   `storage.js` (`CDStorage`: IndexedDB, crypto, `repo`), `app.js` (UI only),
   then `sw.js`, `manifest.webmanifest`,
   `vendor/` (Tesseract.js 6.0.1 + LSTM cores + English model, vendored so OCR
@@ -52,7 +54,7 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 ## Commands
 
 ```sh
-cd web && npm install && npm test      # 88 checks: contract, auto-crop, crop safety, corner editor, panel conversion, calibration, storage, OCR parse + P/T, copy merge, live OCR, UI flows
+cd web && npm install && npm test      # 107 checks: contract, auto-crop, crop safety, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
 cd web && npm run serve                 # http://localhost:8080
 cd web && npm run icons                 # regenerate icons/ with headless Chromium
 ```
@@ -78,6 +80,18 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   trim (`preparePhoto` `trim: false`): what the user marks is exactly what is used. The
   editor's copy of the photo lives in memory only until the review ends; every exit
   from the review must go through `endReview()`, which drops it and clears the canvases.
+- Light (`light.js`), on the straightened card, before trim and conversion: `readLight` reads
+  how the light falls from the surface AROUND the card, never from the card, so dark or
+  bright art cannot be mistaken for light. It returns null when the surface cannot tell (too
+  little, too dark, patterned). `evenLight` returns the same canvas when the light is already
+  even. On near-white paper it also removes the light's color cast. `mergeCards` lines a second
+  photo up with the first and takes it only where the first is brighter, since glare only adds
+  light; it returns null for a different card. `checkLight` and `isBlurry` make the warnings.
+  Thresholds are in `LIGHT` / `PAIR`, tested as a set: do not retune them casually.
+- In the review, `state.review.cards[crop]` holds each crop's straightened card and its light;
+  `finishCard` redoes light → second photo → output for one crop. The second photo lives in
+  `state.review` only, so `endReview()` drops it. `processSource` treats a photo taken while a
+  review is open as the second photo.
 - Landscape cards warp to 1200×900, trim, then turn counterclockwise to portrait.
   Only the web app does this; mobile still center-crops.
 - Copy Card is two scans plus a review (`copystep` screen for steps 1–2, `copy` for
@@ -87,8 +101,9 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   need no IDB version bump; changing the shape of existing fields does.
 - Library thumbnails are 96×128, smoothly downscaled and cached per record id for
   the session (not pixelated); the final preview stays pixelated, as on the badge.
-  Rotate 90° defaults to on (landscape badge); the user's choice is remembered in
-  localStorage (`card_display.rotate`) and overrides that.
+  Rotate 90° defaults to off (EZ Sign shows the 4.2" screen upright). The first export asks
+  which way the display is set; the answer is remembered in localStorage
+  (`card_display.direction`). The older `card_display.rotate` is ignored on purpose.
 - Sections inside each script are marked with banner comments. A new script must
   be added to `index.html` (in dependency order) and to `SHELL` in `sw.js`.
   `app.js` reads other scripts only through their namespaces, destructured at
@@ -112,9 +127,14 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
 `INKS` holds red and yellow as the panel shows them, on a scale where the panel's
 own black is 0 and its own white is 1. It stays at the pure values until measured:
 
-1. Open `calibrate.html`, download the test pattern, and send it to the display with
-   EZ Sign in Pure Color mode. The striped row must look even; blotches or broken
-   lines mean EZ Sign is converting the image a second time.
+Two photos of the display (2026-12-27) both gave about red [0.32, 0, 0] and yellow
+[1.3, 0.6, 0], but with those values test cards were not rendered better overall, so the
+pure values stay.
+
+1. Open `calibrate.html`, download the test pattern in the direction EZ Sign shows the
+   screen, and send it with EZ Sign in Pure Color mode. The red frame must show on all four
+   sides (the rim hides 2 or 3 pixels) and the striped row must look even. Blank bands mean
+   the wrong direction, broken lines mean EZ Sign resized it.
 2. Photograph the display in bright, even light. Choose the photo on the page and tap
    the four corners of the screen area, from the white square, clockwise.
 3. Copy the `const INKS = …` line into `web/pipeline.js`, and the same numbers into the
