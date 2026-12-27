@@ -179,6 +179,15 @@
     <dl class="kv" id="final-meta"></dl>
     <div class="field">
       <label class="check"><input type="checkbox" id="f-rotate"> Rotate 90° for a landscape display (400 × 300)</label>
+      <p class="small muted" id="direction-hint"></p>
+    </div>
+    <div class="note" id="direction-ask" role="group" aria-labelledby="direction-title" hidden>
+      <strong id="direction-title">Which way is the screen in EZ Sign?</strong>
+      <p>Look at the preview in the EZ Sign app. If the image goes out the other way, EZ Sign shrinks it and the fine detail is lost.</p>
+      <div class="actions pair">
+        <button class="btn" id="btn-upright" type="button">Taller than wide</button>
+        <button class="btn" id="btn-sideways" type="button">Wider than tall</button>
+      </div>
     </div>
     <div class="actions">
       <button class="btn primary block" id="btn-share" type="button" hidden>
@@ -189,13 +198,14 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
         Download PNG
       </button>
-      <p class="small muted center">In the EZ Sign app, preview with Pure Color, not Dithering. This image is already converted.</p>
+      <p class="small muted center">In the EZ Sign app, preview with Pure Color, not Dithering, and do not zoom, crop or turn the image. It is already the exact size of the screen.</p>
     </div>
     <div class="note">
       <strong>Put it on the display</strong>
       <ol class="steps">
         <li>Send or save the PNG on this phone.</li>
         <li>Open the Santek EZ Sign app and choose the image.</li>
+        <li>Check that it fills the whole screen in the preview. Blank bands mean the direction above is wrong: change it and send again.</li>
         <li>Hold the phone on the display until it refreshes.</li>
       </ol>
     </div>

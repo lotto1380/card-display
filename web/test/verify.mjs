@@ -297,12 +297,13 @@ const conv = await page.evaluate(() => {
   const shown = document.createElement('canvas'); shown.width = 400; shown.height = 300; shown.getContext('2d').putImageData(pd, 0, 0);
   pg.drawImage(shown, 100, 100, 800, 600);
   const inks = cd.measureInks(photo, [[100, 100], [900, 100], [900, 700], [100, 700]]);
-  return { hash, paper: share(30, 300, 270, 370, white), art: share(30, 60, 270, 200, black), pattern: [pattern.width, pattern.height], inks };
+  const up = cd.buildTestPattern(true);
+  return { hash, paper: share(30, 300, 270, 370, white), art: share(30, 60, 270, 200, black), pattern: [pattern.width, pattern.height, up.width, up.height], inks };
 });
 check('panel conversion matches the shared fixture', conv.hash === 2290165458, String(conv.hash));
 check('blank rules box is solid white (≥ 99%)', conv.paper >= 0.99, conv.paper.toFixed(3));
 check('dark art is lifted off solid black (20–80% black)', conv.art > 0.2 && conv.art < 0.8, conv.art.toFixed(3));
-check('test pattern is 400×300', conv.pattern.join() === '400,300');
+check('test pattern is 400×300 sideways, 300×400 upright', conv.pattern.join() === '400,300,300,400');
 check('calibration recovers red and yellow (±0.02)', [0.602, -0.003, -0.016].every((v, i) => Math.abs(conv.inks.red[i] - v) < 0.02) && [1.2, 0.654, 0.025].every((v, i) => Math.abs(conv.inks.yellow[i] - v) < 0.02), JSON.stringify(conv.inks));
 
 // Calibration page: loads on its own and offers the pattern download.
@@ -311,7 +312,8 @@ const calPage = await browser.newPage({ viewport: { width: 400, height: 800 } })
 calPage.on('pageerror', e => calErrors.push(e.message));
 await calPage.goto(base + 'calibrate.html');
 const [patternDownload] = await Promise.all([calPage.waitForEvent('download', { timeout: 10000 }), calPage.click('#btn-pattern')]);
-check('calibrate.html loads cleanly and offers the pattern download', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png', [patternDownload.suggestedFilename(), ...calErrors].join(' | '));
+const [uprightDownload] = await Promise.all([calPage.waitForEvent('download', { timeout: 10000 }), calPage.click('#btn-pattern-upright')]);
+check('calibrate.html loads cleanly and offers the pattern both ways', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png' && uprightDownload.suggestedFilename() === 'test-pattern_300x400.png', [patternDownload.suggestedFilename(), uprightDownload.suggestedFilename(), ...calErrors].join(' | '));
 await calPage.close();
 
 // Light: evening out, two photos, warnings. Invented card faces only, on made-up tables.
@@ -402,6 +404,19 @@ check('two photos: an upside-down second photo still works', light.flipped !== n
 check('two photos: a different card is refused', light.stranger === null);
 check('warnings: none on a good photo, glare named by place, deep shadow named', light.warnPlain.length === 0 && light.warnGlare.length === 1 && /^Glare .*bottom right/.test(light.warnGlare[0]) && /bottom.*much darker/.test(light.warnDark.join()), JSON.stringify([light.warnPlain, light.warnGlare, light.warnDark]));
 check('blur check: sharp passes, blurred fails', light.blurry[0] === false && light.blurry[1] === true, JSON.stringify(light.blurry));
+
+// The upright test pattern measures like the sideways one, also when photographed turned.
+const upright = await page.evaluate(() => {
+  const cd = window.__cardDisplay, pattern = cd.buildTestPattern(true), g = pattern.getContext('2d'), id = g.getImageData(0, 0, 300, 400), d = id.data;
+  const frame = [0, 199 * 300, 150, 200 * 300 + 299].every(i => d[i * 4] === 255 && d[i * 4 + 1] === 0);
+  const panel = { '0,0,0': [52, 46, 43], '255,255,255': [172, 167, 155], '255,0,0': [140, 45, 38], '255,255,0': [186, 140, 50] };
+  for (let p = 0; p < d.length; p += 4) { const q = panel[`${d[p]},${d[p + 1]},${d[p + 2]}`]; d[p] = q[0]; d[p + 1] = q[1]; d[p + 2] = q[2]; }
+  const shown = document.createElement('canvas'); shown.width = 300; shown.height = 400; shown.getContext('2d').putImageData(id, 0, 0);
+  const photo = document.createElement('canvas'); photo.width = 1000; photo.height = 800;
+  const h = photo.getContext('2d'); h.translate(900, 100); h.rotate(Math.PI / 2); h.drawImage(shown, 0, 0, 600, 800);
+  return { frame, inks: cd.measureInks(photo, [[900, 100], [900, 700], [100, 700], [100, 100]]) };
+});
+check('upright pattern has a red frame and measures the same inks', upright.frame && Math.abs(upright.inks.red[0] - 0.602) < 0.02 && Math.abs(upright.inks.yellow[1] - 0.654) < 0.02, JSON.stringify(upright.inks));
 
 // Crop safety: black-framed cards on dark tables. Invented faces only.
 await page.evaluate(() => {
@@ -740,19 +755,71 @@ const thumbState = await page.evaluate(() => {
 });
 check('library thumbnails are smooth 96×128', thumbState.w === 96 && thumbState.h === 128 && thumbState.rendering !== 'pixelated', JSON.stringify(thumbState));
 
-// Rotate 90° is on by default; turning it off is remembered.
+// Upright is the default, whatever an older version saved; turning the image is remembered.
+await page.evaluate(() => { localStorage.setItem('card_display.rotate', 'true'); localStorage.removeItem('card_display.direction'); });
 await page.click('#list .row');
 await page.waitForSelector('#screen-final:not([hidden])');
 const rotateBefore = await page.evaluate(() => ({ checked: document.getElementById('f-rotate').checked, rendering: getComputedStyle(document.getElementById('final-img')).imageRendering }));
-await page.uncheck('#f-rotate');
+await page.check('#f-rotate');
 await page.click('#btn-final-back');
 await page.waitForSelector('#screen-library:not([hidden])');
 await page.click('#list .row');
 await page.waitForSelector('#screen-final:not([hidden])');
-const rotateAfter = await page.evaluate(() => ({ checked: document.getElementById('f-rotate').checked, landscape: document.getElementById('final-img').classList.contains('landscape'), stored: localStorage.getItem('card_display.rotate') }));
+const rotateAfter = await page.evaluate(() => ({ checked: document.getElementById('f-rotate').checked, landscape: document.getElementById('final-img').classList.contains('landscape'), stored: localStorage.getItem('card_display.direction') }));
 check('final preview stays pixelated', rotateBefore.rendering === 'pixelated', rotateBefore.rendering);
-check('Rotate 90° is on by default', rotateBefore.checked, JSON.stringify(rotateBefore));
-check('turning Rotate 90° off is remembered', !rotateAfter.checked && !rotateAfter.landscape && rotateAfter.stored === 'false', JSON.stringify(rotateAfter));
+check('images go out upright by default', !rotateBefore.checked, JSON.stringify(rotateBefore));
+check('turning Rotate 90° on is remembered', rotateAfter.checked && rotateAfter.landscape && rotateAfter.stored === '"sideways"', JSON.stringify(rotateAfter));
+await page.click('#btn-final-back');
+await page.waitForSelector('#screen-library:not([hidden])');
+
+// Review with a second photo, then the first export asks which way the display is set.
+const shots = await page.evaluate(async () => {
+  const out = {};
+  for (const [name, options] of Object.entries({ first: { spot: [0.7, 0.8] }, second: { spot: [0.25, 0.3], deg: -4 }, stranger: { other: true } })) {
+    const blob = await new Promise(r => window.__shoot(options).photo.toBlob(r, 'image/png'));
+    out[name] = Array.from(new Uint8Array(await blob.arrayBuffer()));
+  }
+  return out;
+});
+for (const [name, bytes] of Object.entries(shots)) await writeFile(resolve(outDir, `light-${name}.png`), Buffer.from(bytes));
+const preview = () => page.evaluate(() => document.getElementById('review-canvas').toDataURL());
+const addSecond = async name => {
+  await page.click('#btn-second');
+  await page.waitForSelector('#screen-camera:not([hidden])');
+  await page.setInputFiles('#file-library', resolve(outDir, `light-${name}.png`));
+  await page.waitForSelector('#screen-review:not([hidden])', { timeout: 15000 });
+};
+await page.evaluate(() => localStorage.removeItem('card_display.direction'));
+await page.click('#btn-scan');
+await page.click('#btn-sheet-continue');
+await page.waitForSelector('#screen-camera:not([hidden])');
+await page.setInputFiles('#file-library', resolve(outDir, 'light-first.png'));
+await page.waitForSelector('#screen-review:not([hidden])', { timeout: 15000 });
+const onePhoto = await preview();
+check('review names the glare and offers a second photo', /Glare on the bottom right/.test(await page.textContent('#review-warn')) && await page.isVisible('#btn-second'), await page.textContent('#review-warn'));
+await page.fill('#f-name', 'Glare Test');
+await page.click('#btn-second');
+await page.waitForSelector('#screen-camera:not([hidden])');
+await page.click('#btn-back');
+check('calling off the second photo keeps the review', await page.isVisible('#screen-review') && await preview() === onePhoto && await page.inputValue('#f-name') === 'Glare Test');
+await addSecond('stranger');
+await page.waitForFunction(() => /does not line up/.test(document.getElementById('toast').textContent), null, { timeout: 15000 });
+check('a second photo of another card is refused', await preview() === onePhoto);
+await addSecond('second');
+await page.waitForFunction(() => /filled in from the second/.test(document.getElementById('second-note').textContent), null, { timeout: 15000 });
+check('a second photo removes the glare and the warning', await preview() !== onePhoto && await page.isHidden('#review-warn'));
+await page.screenshot({ path: resolve(outDir, 'review-second.png'), fullPage: true });
+await page.click('#btn-second');
+check('going back to one photo restores it', await preview() === onePhoto);
+await page.click('#btn-confirm');
+await page.waitForSelector('#screen-final:not([hidden])', { timeout: 10000 });
+await page.click('#btn-download');
+check('the first export asks which way the display is set', await page.isVisible('#direction-ask'));
+await page.screenshot({ path: resolve(outDir, 'final-direction.png'), fullPage: true });
+const [uprightExport] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#btn-upright')]);
+check('upright export is sent as is and not asked again', uprightExport.suggestedFilename() === 'Glare_Test_card_display.png' && await page.isHidden('#direction-ask'), uprightExport.suggestedFilename());
+const [again] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#btn-download')]);
+check('the next export goes straight out', again.suggestedFilename() === 'Glare_Test_card_display.png');
 await page.click('#btn-final-back');
 await page.waitForSelector('#screen-library:not([hidden])');
 

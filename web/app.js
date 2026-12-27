@@ -652,7 +652,7 @@
       toast('This card image could not be read.');
       return;
     }
-    $('f-rotate').checked = prefs.get('rotate', true); // the 4.2" badge is landscape
+    $('f-rotate').checked = prefs.get('direction', 'upright') === 'sideways'; // EZ Sign shows the 4.2" screen upright
     renderFinalImage();
     const meta = $('final-meta');
     meta.replaceChildren();
@@ -665,6 +665,7 @@
       const dd = document.createElement('dd'); dd.textContent = v;
       meta.append(dt, dd);
     }
+    $('direction-ask').hidden = true;
     $('btn-share').hidden = !transfer.share.isAvailable();
     show('final', record.name);
   }
@@ -679,8 +680,37 @@
     const img = $('final-img');
     img.classList.toggle('landscape', $('f-rotate').checked);
     img.src = currentOutputCanvas().toDataURL('image/png');
+    $('direction-hint').textContent = $('f-rotate').checked
+      ? 'For EZ Sign set to a screen that is wider than tall.'
+      : 'For EZ Sign set to a screen that is taller than wide.';
   }
-  $('f-rotate').addEventListener('change', () => { prefs.set('rotate', $('f-rotate').checked); renderFinalImage(); });
+  function setDirection(sideways) {
+    $('f-rotate').checked = sideways;
+    prefs.set('direction', sideways ? 'sideways' : 'upright');
+    renderFinalImage();
+  }
+  $('f-rotate').addEventListener('change', () => setDirection($('f-rotate').checked));
+
+  // Before the very first export the user says which way the display is set, since
+  // EZ Sign shrinks an image that comes in the wrong direction. After that the
+  // checkbox remembers it. (The older 'rotate' preference is ignored on purpose:
+  // it defaulted to the direction that shrinks.)
+  let pendingSend = null;
+  function sendChecked(adapter, button) {
+    if (prefs.get('direction', null)) { sendWith(adapter, button); return; }
+    pendingSend = [adapter, button];
+    $('direction-ask').hidden = false;
+    $('direction-ask').scrollIntoView({ block: 'center' });
+    $('btn-upright').focus();
+  }
+  for (const [id, sideways] of [['btn-upright', false], ['btn-sideways', true]]) {
+    $(id).addEventListener('click', () => {
+      setDirection(sideways);
+      $('direction-ask').hidden = true;
+      if (pendingSend) sendWith(...pendingSend);
+      pendingSend = null;
+    });
+  }
 
   async function sendWith(adapter, button) {
     button.disabled = true;
@@ -693,8 +723,8 @@
       toast(adapter.id === 'share' ? 'Sharing did not work here. Use Download instead.' : 'Download did not start. Press and hold the image to save it.');
     } finally { button.disabled = false; }
   }
-  $('btn-share').addEventListener('click', () => sendWith(transfer.share, $('btn-share')));
-  $('btn-download').addEventListener('click', () => sendWith(transfer.download, $('btn-download')));
+  $('btn-share').addEventListener('click', () => sendChecked(transfer.share, $('btn-share')));
+  $('btn-download').addEventListener('click', () => sendChecked(transfer.download, $('btn-download')));
 
   $('btn-final-back').addEventListener('click', () => openLibrary(state.game));
   let deleteArmed = false;

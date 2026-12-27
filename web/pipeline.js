@@ -674,24 +674,35 @@
   // Calibration (used by calibrate.html only): a test pattern for the panel and
   // the measurement of its real red and yellow from a photo of that pattern.
   // ---------------------------------------------------------------------------
-  const PATTERN = { cols: 8, rows: 6, cell: 50 }; // 400×300, landscape like the badge
-  const patternInk = (cx, cy) => (cx + 2 * cy) % 4; // PALETTE index of a solid cell
+  // Two layouts of 50-pixel cells, one per way the display can be set. first is
+  // the PALETTE index of each solid row's first cell; the rows below are the detail check.
+  const PATTERN = {
+    cell: 50,
+    sideways: { cols: 8, first: [0, 2, 0, 2, 0], detail: 1 }, // 400×300
+    upright: { cols: 6, first: [0, 2, 1, 3, 2, 0], detail: 2 }, // 300×400
+  };
 
-  function buildTestPattern() {
-    const { cols, rows, cell } = PATTERN, w = cols * cell, h = rows * cell;
+  function buildTestPattern(upright = false) {
+    const { cell } = PATTERN, { cols, first, detail } = upright ? PATTERN.upright : PATTERN.sideways;
+    const w = cols * cell, h = (first.length + detail) * cell;
     const c = makeCanvas(w, h), g = c.getContext('2d'), id = g.createImageData(w, h), d = id.data;
     for (let y = 0, p = 0; y < h; y++) {
       for (let x = 0; x < w; x++, p += 4) {
         const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
-        let ink = patternInk(cx, cy);
-        if (cy === rows - 1) { // bottom row: detail check, must look even and unbroken
-          if (cx < 2) ink = (x + y) % 2; // 1 px checkerboard
-          else if (cx < 4) ink = x % 2; // 1 px vertical lines
-          else if (cx < 6) ink = y % 2; // 1 px horizontal lines
+        let ink;
+        if (cy < first.length) ink = (first[cy] + cx) % 4;
+        else { // detail check, must look even and unbroken
+          const kind = upright && cy === first.length ? 3 : Math.floor(cx / 2);
+          if (kind === 0) ink = (x + y) % 2; // 1 px checkerboard
+          else if (kind === 1) ink = x % 2; // 1 px vertical lines
+          else if (kind === 2) ink = y % 2; // 1 px horizontal lines
           else ink = (Math.floor(x / 2) + Math.floor(y / 2)) % 2; // 2 px checkerboard
         }
         // Corner mark: a white square in the black top-left cell.
         if (x >= 6 && x < 16 && y >= 6 && y < 16) ink = 1;
+        // A red frame, 4 pixels wide because the display's rim hides the outer 2 or
+        // 3. A side missing altogether means the image was cropped.
+        if (x < 4 || y < 4 || x >= w - 4 || y >= h - 4) ink = 2;
         const q = PALETTE[ink];
         d[p] = q[0]; d[p + 1] = q[1]; d[p + 2] = q[2]; d[p + 3] = 255;
       }
@@ -702,15 +713,18 @@
 
   // corners: [marked corner, then clockwise] in photo pixels. Returns
   // { red, yellow, contrast } on the INKS scale, or throws with a plain message.
+  // The marked corner's first side tells the two layouts apart.
   function measureInks(photo, corners) {
-    const { cols, rows, cell } = PATTERN, w = cols * cell, h = rows * cell;
+    const upright = dist(corners[0], corners[1]) + dist(corners[2], corners[3]) < dist(corners[1], corners[2]) + dist(corners[3], corners[0]);
+    const { cell } = PATTERN, { cols, first, detail } = upright ? PATTERN.upright : PATTERN.sideways;
+    const w = cols * cell, h = (first.length + detail) * cell;
     const flat = warpQuad(photo, corners, w, h);
     const d = flat.getContext('2d').getImageData(0, 0, w, h).data;
     const linear = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
     const sums = [0, 1, 2, 3].map(() => [0, 0, 0]), counts = [0, 0, 0, 0];
-    for (let cy = 0; cy < rows - 1; cy++) {
+    for (let cy = 0; cy < first.length; cy++) {
       for (let cx = 0; cx < cols; cx++) {
-        const ink = patternInk(cx, cy);
+        const ink = (first[cy] + cx) % 4;
         for (let ch = 0; ch < 3; ch++) {
           const values = [];
           for (let y = cy * cell + 18; y < (cy + 1) * cell - 10; y++) {
