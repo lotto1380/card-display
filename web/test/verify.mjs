@@ -523,6 +523,49 @@ check('an art band is never taken for a sideways card', safety.band.every(Boolea
 check('marked corners give a 900×1200 card and a 300×400 image', safety.manual.join() === '900,1200,300,400', safety.manual.join());
 check('crossed corners are refused', safety.crossed);
 
+// Tilted cards, cards partly in shadow, glare on a black border, clean text boxes. Invented faces only.
+const tilt = await page.evaluate(() => {
+  const cd = window.__cardDisplay, S = window.__scenes;
+  // Lay a flat picture on the wooden table with its corners at q (true perspective).
+  S.leaning = (pic, q) => {
+    const c = S.woodTable(), g = c.getContext('2d'), id = g.getImageData(0, 0, 1200, 1600), d = id.data;
+    const w = pic.width, h = pic.height, src = pic.getContext('2d').getImageData(0, 0, w, h).data;
+    const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = q;
+    const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2, sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3, det = dx1 * dy2 - dx2 * dy1;
+    const k = (sx * dy2 - dx2 * sy) / det, l = (dx1 * sy - sx * dy1) / det;
+    const m = [x1 - x0 + k * x1, x3 - x0 + l * x3, x0, y1 - y0 + k * y1, y3 - y0 + l * y3, y0, k, l, 1];
+    const inv = [m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4], m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5], m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]];
+    for (let y = 0, p = 0; y < 1600; y++) for (let x = 0; x < 1200; x++, p += 4) {
+      const z = inv[6] * x + inv[7] * y + inv[8], u = (inv[0] * x + inv[1] * y + inv[2]) / z, v = (inv[3] * x + inv[4] * y + inv[5]) / z;
+      if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+      const s = (Math.floor(v * h) * w + Math.floor(u * w)) * 4;
+      for (let j = 0; j < 3; j++) d[p + j] = src[s + j];
+    }
+    g.putImageData(id, 0, 0);
+    return c;
+  };
+  // A phone over a flat w × h mm shape, leaning by a degrees to one side.
+  const seen = (w, h, a) => {
+    const f = 1200, far = 140, t = a * Math.PI / 180;
+    return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => { const x = i * w / 2, y = j * h / 2, z = far + x * Math.sin(t); return [600 + f * x * Math.cos(t) / z, 800 + f * y / z]; });
+  };
+  const off = (photo, q) => { const f = cd.findCardQuad(photo); return f && f.sure ? Math.max(...f.corners.map((p, i) => Math.hypot(p[0] - q[i][0], p[1] - q[i][1]))) : null; };
+  const shade = c => { // the lower left of the photo in deep shadow
+    const g = c.getContext('2d'), id = g.getImageData(0, 0, 1200, 1600), d = id.data;
+    for (let y = 0, p = 0; y < 1600; y++) for (let x = 0; x < 1200; x++, p += 4) { const m = 1 - 0.92 / ((1 + Math.exp((x - 420) / 20)) * (1 + Math.exp((1050 - y) / 20))); for (let j = 0; j < 3; j++) d[p + j] *= m; }
+    g.putImageData(id, 0, 0);
+    return c;
+  };
+  const card = S.tokenCard(), q = seen(63, 88, 32), r = seen(63, 88, -30), slab = document.createElement('canvas');
+  slab.width = 500; slab.height = 1000;
+  const g = slab.getContext('2d'); g.fillStyle = '#0c0c0e'; g.fillRect(0, 0, 500, 1000); g.fillStyle = '#c8ccd2'; g.fillRect(24, 50, 452, 900);
+  const s = seen(60, 120, 30), phone = cd.findCardQuad(S.leaning(slab, s));
+  return { tilted: [off(S.leaning(card, q), q), off(S.leaning(card, r), r)], shaded: off(shade(S.leaning(card, r)), r), phone: !!(phone && phone.sure) };
+});
+const close = v => v !== null && v < 20;
+check('a tilted card is found', tilt.tilted.every(close), JSON.stringify(tilt.tilted));
+check('a tilted card with one corner in deep shadow is found', close(tilt.shaded), String(tilt.shaded));
+check('a tilted phone-shaped object is not taken for a card', !tilt.phone);
 const veil = await page.evaluate(() => {
   const cd = window.__cardDisplay, make = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
   const face = border => {

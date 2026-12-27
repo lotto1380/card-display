@@ -450,6 +450,39 @@
   }
 
   // Size, shape and side checks for a quad in small-copy pixels.
+  // How far four corners are from any view of a real 63 × 88 mm card: 0 is a
+  // perfect match. A tilted card's sides are neither parallel nor in proportion,
+  // but only certain shapes can come from tilting one in front of a phone, so
+  // this is a stricter test than side angles alone.
+  const TILT = { off: 0.05, skew: 36, minRatio: 1.02, maxRatio: 2.1, lens: [0.62, 0.7, 0.78, 0.9, 1.1, 1.5, 2.2], near: 0.55 };
+  function offCard(corners, landscape, w, h) {
+    const q = corners.map(([x, y]) => [x - w / 2, y - h / 2]), long = Math.max(w, h);
+    // Homography from the unit square, by the usual closed form.
+    const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = q;
+    const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2, sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+    const det = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(det) < 1e-6) return 1;
+    const g = (sx * dy2 - dx2 * sy) / det, k = (dx1 * sy - sx * dy1) / det;
+    const W = landscape ? 88 : 63, H = landscape ? 63 : 88;
+    const a = [(x1 - x0 + g * x1) / W, (y1 - y0 + g * y1) / W, g / W], b = [(x3 - x0 + k * x3) / H, (y3 - y0 + k * y3) / H, k / H];
+    let best = 1;
+    for (const lens of TILT.lens) {
+      const f = lens * long, p = [a[0] / f, a[1] / f, a[2]], r = [b[0] / f, b[1] / f, b[2]];
+      const np = Math.hypot(...p), nr = Math.hypot(...r), lean = Math.abs(p[0] * r[0] + p[1] * r[1] + p[2] * r[2]) / (np * nr);
+      const cross = (p[0] * r[1] - p[1] * r[0]) / (np * nr); // how squarely the camera faces the card
+      if (Math.abs(cross) < TILT.near) continue;
+      best = Math.min(best, Math.max(lean, Math.abs(Math.log(np / nr))));
+    }
+    return best;
+  }
+
+  // Whether the card lies on its side: the way round that fits a real card
+  // better, or the longer sides when both fit about as well.
+  const liesDown = (corners, across, down, w, h) => {
+    const lying = offCard(corners, true, w, h), standing = offCard(corners, false, w, h);
+    return Math.abs(lying - standing) > TILT.off ? lying < standing : across > down;
+  };
+
   function gradeQuad({ corners, support }, w, h) {
     const [tl, tr, br, bl] = corners;
     const across = (dist(tl, tr) + dist(bl, br)) / 2, down = (dist(tl, bl) + dist(tr, br)) / 2;
@@ -458,9 +491,12 @@
     const skew = Math.max(Math.abs(heading(tl, tr) - heading(bl, br)), Math.abs(heading(tl, bl) - heading(tr, br)), Math.abs(heading(tl, bl) - heading(tl, tr) - 90));
     const mean = support.reduce((a, v) => a + v, 0) / 4;
     const area = across * down;
-    const ok = area >= DETECT.minArea * w * h && ratio >= DETECT.minRatio && ratio <= DETECT.maxRatio && skew <= DETECT.skew
+    const lying = liesDown(corners, across, down, w, h);
+    const shaped = (ratio >= DETECT.minRatio && ratio <= DETECT.maxRatio && skew <= DETECT.skew)
+      || (skew <= TILT.skew && offCard(corners, lying, w, h) <= TILT.off);
+    const ok = area >= DETECT.minArea * w * h && shaped
       && Math.min(...support) >= DETECT.support && mean >= DETECT.meanSupport;
-    return { ok, area, mean, landscape: across > down };
+    return { ok, area, mean, landscape: lying };
   }
 
   // Black-bordered cards on any lighter surface, patterned or not: look for the
@@ -468,10 +504,13 @@
   // darker inside on all four sides. Steps are ratios, so lamp light and
   // shadows do not matter, and the sign rules out the frame's inner edge.
   const FRAME = {
-    step: 0.3, reach: 5, angles: 14, lines: 14, minVotes: 0.16, // edge strength (log), search range, candidates per side
+    step: 0.3, reach: 5, angles: 27, lines: 14, minVotes: 0.16, // edge strength (log), search range, candidates per side
     support: 0.74, meanSupport: 0.86, tolerance: 2, size: 0.15, shape: 0.5, // how much of each side must be border; what settles close calls
     minRatio: 1.3, maxRatio: 1.5, skew: 9, depth: 0.03, dark: 0.22, luma: 120, chroma: 55, // the border itself: this deep, this much darker than outside, nearly black
-    hue: 0.08, grain: 0.35, // just outside must look like the table at the photo's edge: its hue, and this share of its grain
+    past: [0.015, 0.045], // a border that goes on this far past a corner (shares of the side) shows the corner is not one
+    night: 3.6, hidden: 0.6, // darker than this (log) the table is lost in shadow; at most this share of a side may be
+    weak: 0.4, strong: 0.93, close: 0.03, // one side washed out by glare may be this weak if the other three are this good and the shape is this close to a card
+    hue: 0.08, lampHue: 0.13, even: 0.7, grain: 0.35, // a clearly grained table may differ more, since a lamp's shine pales it; just outside must look like the table at the photo's edge: its hue, and this share of its grain
   };
 
   // The table's hue and grain in a set of [x, y] points of the small copy.
@@ -510,6 +549,7 @@
       for (let y = R; y < h - R; y += flat ? 1 : 2) for (let x = R; x < w - R; x += flat ? 2 : 1) {
         const i = y * w + x;
         if (o[i] < FRAME.step || o[i] < o[i - k] || o[i] < o[i + k] || o[i] < o[i - 2 * k] || o[i] < o[i + 2 * k]) continue;
+        if (!inky[i + 2 * k] || !inky[i + 3 * k] || !inky[i + 4 * k]) continue; // a border has black behind its edge, grain rarely does
         const along = (flat ? x : y) - len / 2, across = flat ? y : x;
         for (let a = 0; a < A; a++) { const b = Math.floor((across - along * tans[a] + off) / 2); if (b >= 0 && b < B) votes[a * B + b]++; }
       }
@@ -527,12 +567,13 @@
     const T = FRAME.tolerance;
     // Share of a side's straight part (corners are round) that really has the step.
     // and a band of black behind it, as deep as a printed border.
-    const sideSupport = (s, p, q, width) => {
+    const sideSupport = (s, p, q, width, from = 0.06, to = 0.94) => {
       const len = dist(p, q), [dx, dy] = dirs[s], deep = Math.max(4, Math.round(width * FRAME.depth));
-      let hit = 0, all = 0;
-      for (let t = 0.06; t <= 0.94; t += 3 / len) {
+      let hit = 0, all = 0, hidden = 0;
+      for (let t = from; t <= to; t += Math.min(3 / len, (to - from) / 6)) {
         const x = Math.round(p[0] + (q[0] - p[0]) * t), y = Math.round(p[1] + (q[1] - p[1]) * t);
         all++;
+        const before = hit;
         for (let k = -T; k <= T; k++) {
           const X = x + dx * k, Y = y + dy * k, X1 = X + dx * deep, Y1 = Y + dy * deep;
           if (X < R || X >= w - R || Y < R || Y >= h - R || X1 < 0 || X1 >= w || Y1 < 0 || Y1 >= h) continue;
@@ -543,34 +584,57 @@
           for (let j = 2; j <= deep; j++) { const m = i + j * (dy * w + dx); if (inky[m] && G[m] < outside - FRAME.dark) black++; }
           if (black >= 0.8 * (deep - 1)) { hit++; break; }
         }
+        // In deep shadow the table is as black as the border: no edge can show
+        // there, so it counts neither for nor against.
+        if (hit === before) {
+          const X = Math.min(w - 1, Math.max(0, x - 5 * dx)), Y = Math.min(h - 1, Math.max(0, y - 5 * dy)), X1 = Math.min(w - 1, Math.max(0, x + 4 * dx)), Y1 = Math.min(h - 1, Math.max(0, y + 4 * dy));
+          if (G[Y * w + X] < FRAME.night && G[Y1 * w + X1] < FRAME.night) hidden++;
+        }
       }
-      return hit / Math.max(1, all);
+      return hidden > FRAME.hidden * all ? 0 : hit / Math.max(1, all - hidden);
     };
+    // Four good sides, or three very good ones and a card's exact shape.
+    const holds = (support, off, slack) => {
+      const v = [...support].sort((a, b) => a - b), mean = (v[0] + v[1] + v[2] + v[3]) / 4;
+      return (v[0] >= FRAME.support - slack && mean >= FRAME.meanSupport - slack)
+        || (v[0] >= FRAME.weak && (v[1] + v[2] + v[3]) / 3 >= FRAME.strong - slack / 2 && v[1] >= FRAME.support && off <= FRAME.close + slack / 10);
+    };
+    // True when a side is a line across the card, not its edge: the border then
+    // carries on past both of its ends.
+    const cutsAcross = (c, width) => [0, 1, 2, 3].some(s => {
+      const a = (s + 3) % 4, b = (s + 1) % 4, [out0, out1] = FRAME.past;
+      return sideSupport(a, c[a], c[s], width, 1 + out0, 1 + out1) >= 0.7 && sideSupport(b, c[b], c[(b + 1) % 4], width, -out1, -out0) >= 0.7;
+    });
     const passed = [];
+    let hunch = null; // the most card-like shape seen, for the corner handles when nothing passes
     const heading = (p, q) => Math.atan2(q[1] - p[1], q[0] - p[0]) * 180 / Math.PI;
     for (const t of candidates[0]) for (const b of candidates[2]) {
       if (b.c0 - t.c0 < 0.25 * h) continue;
       for (const l of candidates[3]) for (const r of candidates[1]) {
         if (r.c0 - l.c0 < 0.25 * w) continue;
         const rough = (b.c0 - t.c0) / (r.c0 - l.c0), ratio0 = Math.max(rough, 1 / rough);
-        if (ratio0 < FRAME.minRatio * 0.9 || ratio0 > FRAME.maxRatio * 1.1) continue;
+        if (ratio0 < TILT.minRatio * 0.9 || ratio0 > TILT.maxRatio * 1.1) continue;
         const c = [crossing(t.line, l.line), crossing(t.line, r.line), crossing(b.line, r.line), crossing(b.line, l.line)];
         if (c.some(p => !p || p[0] < -2 || p[0] > w + 2 || p[1] < -2 || p[1] > h + 2)) continue;
         const across = (dist(c[0], c[1]) + dist(c[3], c[2])) / 2, down = (dist(c[0], c[3]) + dist(c[1], c[2])) / 2, ratio = Math.max(across, down) / Math.min(across, down);
-        if (ratio < FRAME.minRatio || ratio > FRAME.maxRatio || across * down < DETECT.minArea * n) continue;
+        if (ratio < TILT.minRatio || ratio > TILT.maxRatio || across * down < DETECT.minArea * n) continue;
         const skew = Math.max(Math.abs(heading(c[0], c[1]) - heading(c[3], c[2])), Math.abs(heading(c[0], c[3]) - heading(c[1], c[2])), Math.abs(heading(c[0], c[3]) - heading(c[0], c[1]) - 90));
-        if (skew > FRAME.skew) continue;
+        const flat = skew <= FRAME.skew && ratio >= FRAME.minRatio && ratio <= FRAME.maxRatio;
+        const lying = liesDown(c, across, down, w, h), off = offCard(c, lying, w, h);
+        if (skew > TILT.skew || off > (flat ? 1 : 2 * TILT.off)) continue;
         const support = [];
-        let ok = true;
-        for (let s = 0; s < 4 && ok; s++) { support[s] = sideSupport(s, c[s], c[(s + 1) % 4], Math.min(across, down)); if (support[s] < FRAME.support - 0.1) ok = false; }
-        if (!ok) continue;
+        for (let s = 0; s < 4; s++) { support[s] = sideSupport(s, c[s], c[(s + 1) % 4], Math.min(across, down)); if (support[s] < FRAME.weak && support.filter(v => v < FRAME.weak).length > 1) break; }
+        if (support.length < 4) continue;
+        const like = support.reduce((a, v) => a + v, 0) / 4 - 2 * off + FRAME.size * Math.log(across * down / n);
+        if ((!hunch || like > hunch.mean) && !cutsAcross(c, Math.min(across, down))) hunch = { corners: c, mean: like, landscape: lying, ok: false };
+        if ((!flat && off > TILT.off) || Math.min(...support) < FRAME.weak || !holds(support, off, 0.1) || cutsAcross(c, Math.min(across, down))) continue;
         const mean = support.reduce((a, v) => a + v, 0) / 4;
-        passed.push({ corners: c, support, mean, area: across * down, ratio, landscape: across > down });
+        passed.push({ corners: c, support, mean, area: across * down, off, landscape: lying });
       }
     }
-    if (!passed.length) return null;
+    if (!passed.length) return hunch;
     // Best supported wins; size and a card's proportions only settle close calls.
-    for (const p of passed) p.score = p.mean + FRAME.size * Math.log(p.area / n) - FRAME.shape * Math.abs(Math.log(p.ratio / (88 / 63)));
+    for (const p of passed) p.score = p.mean + FRAME.size * Math.log(p.area / n) - FRAME.shape * Math.min(0.2, p.off);
     const best = passed.reduce((a, p) => (p.score > a.score ? p : a));
     // Straighten each side through its own step pixels.
     for (let pass = 0; pass < 2; pass++) {
@@ -589,7 +653,9 @@
       if (lines.some(l => !l)) break;
       const c = [crossing(lines[0], lines[3]), crossing(lines[0], lines[1]), crossing(lines[2], lines[1]), crossing(lines[2], lines[3])];
       if (c.some(p => !p) || !isConvex(c)) break;
-      best.corners = c;
+      const width = Math.min(dist(c[0], c[1]), dist(c[0], c[3])), mean = c.reduce((a, p, s) => a + sideSupport(s, p, c[(s + 1) % 4], width), 0) / 4;
+      if (mean < best.mean - 0.02) break; // never trade a well-supported line for a worse one
+      best.corners = c; best.mean = Math.max(best.mean, mean);
     }
     // The surface just outside must be the table, not a light card around dark art.
     const rim = [], beside = [];
@@ -603,13 +669,16 @@
         if (x > 3 && x < w - 4 && y > 3 && y < h - 4) beside.push([x, y]);
       }
       if (beside.length < 12) return false; // the card runs up to the photo's edge here
-      const near = surface(d, w, h, G, beside);
-      return Math.abs(near.red - table.red) > FRAME.hue || Math.abs(near.blue - table.blue) > FRAME.hue || near.grain < FRAME.grain * table.grain;
+      const near = surface(d, w, h, G, beside), hue = near.grain > FRAME.even * table.grain ? FRAME.lampHue : FRAME.hue;
+      return Math.abs(near.red - table.red) > hue || Math.abs(near.blue - table.blue) > hue || near.grain < FRAME.grain * table.grain;
     }).length > 1; // one odd side may be a gap between boards or a shine
     const width = Math.min(dist(best.corners[0], best.corners[1]), dist(best.corners[0], best.corners[3]));
     best.support = best.corners.map((p, s) => sideSupport(s, p, best.corners[(s + 1) % 4], width));
     best.mean = best.support.reduce((a, v) => a + v, 0) / 4;
-    best.ok = !alien && Math.min(...best.support) >= FRAME.support && best.mean >= FRAME.meanSupport;
+    const [c0, c1, c2, c3] = best.corners;
+    best.landscape = liesDown(best.corners, (dist(c0, c1) + dist(c3, c2)) / 2, (dist(c0, c3) + dist(c1, c2)) / 2, w, h);
+    best.off = offCard(best.corners, best.landscape, w, h);
+    best.ok = !alien && !cutsAcross(best.corners, width) && holds(best.support, best.off, 0);
     return best;
   }
 
@@ -644,7 +713,7 @@
     if (!best) {
       const frame = findFrameQuad(d, w, h);
       if (frame && frame.ok) best = frame;
-      else if (frame && !guess) guess = frame;
+      else if (frame) guess = frame;
     }
     const found = best || guess;
     if (!found) return null;
