@@ -744,6 +744,24 @@ const edgePos = await handlePos(touchPage);
 check('touch: handles stay reachable at the photo\'s edges', reachable.every(Boolean) && same(edgePos, ['0% 0%', '100% 0%', '100% 100%', '0% 100%']), JSON.stringify([reachable, edgePos]));
 await touchPage.evaluate(() => document.querySelector('.corner-stage').scrollIntoView({ block: 'center' }));
 await touchPage.screenshot({ path: resolve(outDir, 'corners-touch-edges.png') });
+// No card found, at the height a phone browser leaves free: the review opens
+// with the whole photo on screen, so every handle shows wherever it sits.
+await touchPage.setViewportSize({ width: 390, height: 664 });
+await touchPage.click('#btn-back');
+await touchPage.waitForSelector('#screen-library:not([hidden])');
+await touchPage.click('#btn-scan');
+await touchPage.click('#btn-sheet-continue');
+await touchPage.waitForSelector('#screen-camera:not([hidden])');
+await touchPage.setInputFiles('#file-library', photoPath);
+await touchPage.waitForSelector('#corner-editor:not([hidden])', { timeout: 15000 });
+await touchPage.waitForTimeout(300);
+const opened = await touchPage.evaluate(() => {
+  const bar = document.querySelector('.topbar').getBoundingClientRect().bottom, photo = document.getElementById('corner-photo').getBoundingClientRect();
+  const shown = [...document.querySelectorAll('.corner')].map(el => { const b = el.getBoundingClientRect(); return b.top >= bar && b.bottom <= innerHeight && document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === el; });
+  return { shown, photo: [Math.round(photo.top), Math.round(photo.bottom)], room: [Math.round(bar), innerHeight] };
+});
+check('no card found: the review opens with all four handles on a phone screen', opened.shown.length === 4 && opened.shown.every(Boolean) && opened.photo[0] - 22 >= opened.room[0] && opened.photo[1] + 22 <= opened.room[1], JSON.stringify(opened));
+await touchPage.screenshot({ path: resolve(outDir, 'corners-opened.png') });
 await touchContext.close();
 
 // Copy card from two photos: scan the copier, scan the target, review, save.

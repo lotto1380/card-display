@@ -413,7 +413,17 @@
     const { ocrCanvas, ocrCorner } = state.review;
     state.review.ocrCanvas = state.review.ocrCorner = null;
     readReviewText(ocrCanvas, ocrCorner);
-    if (state.review.crop === 'manual') openCornerEditor();
+    if (state.review.crop === 'manual') { openCornerEditor(); scrollToEditor(); }
+  }
+
+  // No card found: bring the whole photo with its handles on screen, below the
+  // sticky title bar, and the note above it too where there is room.
+  function scrollToEditor() {
+    const bar = document.querySelector('.topbar').offsetHeight + 8;
+    const note = $('crop-note').getBoundingClientRect(), stage = document.querySelector('.corner-stage').getBoundingClientRect();
+    const half = handles[0].offsetHeight / 2; // a handle on the photo's edge sticks out this far
+    const top = stage.bottom + half - note.top + bar <= window.innerHeight ? note.top : stage.top - half;
+    window.scrollTo(0, window.scrollY + top - bar);
   }
 
   // Read the card text into the review fields. On a second reading, a field
