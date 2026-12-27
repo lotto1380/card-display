@@ -237,8 +237,7 @@
   // solid black border, fit to 3:4. From scratch, no OpenCV.
   // ---------------------------------------------------------------------------
   const CARD_W = 900, CARD_H = 1200;
-  const DETECT = { width: 480, ring: 0.04, threshold: 40, minArea: 0.15, minRatio: 1.15, maxRatio: 1.65, minBlob: 0.0002, maxOthers: 3 };
-  const TRIM = { dark: 64, share: 0.92, slack: 0.01, min: 0.015, max: 0.12, margin: 0.015 };
+  const TRIM = { dark: 64, share: 0.92, slack: 0.01, min: 0.015, max: 0.07, margin: 0.015 };
   const FIT_MAX_CROP = 0.04;
 
   const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -287,23 +286,6 @@
     return { labels, label: best, size: bestSize, others: Math.max(0, inner) };
   }
 
-  // Component area with its holes filled: everything not reachable from the image edge.
-  function filledArea(labels, label, w, h) {
-    const n = w * h, seen = new Uint8Array(n), queue = new Int32Array(n);
-    let tail = 0;
-    const push = i => { if (!seen[i] && labels[i] !== label) { seen[i] = 1; queue[tail++] = i; } };
-    for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
-    for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
-    for (let head = 0; head < tail; head++) {
-      const i = queue[head], x = i % w;
-      if (x > 0) push(i - 1);
-      if (x < w - 1) push(i + 1);
-      if (i >= w) push(i - w);
-      if (i + w < n) push(i + w);
-    }
-    return n - tail;
-  }
-
   function isConvex(q) {
     let sign = 0;
     for (let i = 0; i < 4; i++) {
@@ -315,53 +297,219 @@
     return true;
   }
 
-  // { corners: [tl, tr, br, bl] in source pixels, landscape }, or null.
+  // Every detection attempt runs on a small copy of the photo. steps are
+  // color distances from the background, tried from strict to loose, so a
+  // black-framed card is still separated from a dark table.
+  const DETECT = {
+    width: 480, ring: 0.05, steps: [40, 28, 20, 14, 10, 7], noise: 1.3,
+    minBlob: 0.02, minArea: 0.12, minRatio: 1.22, maxRatio: 1.62,
+    tolerance: 1.6, support: 0.72, meanSupport: 0.82, skew: 10, stray: 0.006,
+  };
+
+  // The background as a flat color plane per channel, fitted to the photo's
+  // outer ring, so uneven light does not read as a card. The worst fifth of
+  // the ring is dropped once and the plane fitted again.
+  function fitBackground(d, w, h) {
+    const rx = Math.max(1, Math.round(w * DETECT.ring)), ry = Math.max(1, Math.round(h * DETECT.ring));
+    let ring = [];
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) if (x < rx || x >= w - rx || y < ry || y >= h - ry) ring.push(y * w + x);
+    }
+    const fit = ids => {
+      // Normal equations for value = a + b·u + c·v, with u and v centered.
+      let n = 0, su = 0, sv = 0, suu = 0, suv = 0, svv = 0;
+      const t = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+      for (const i of ids) {
+        const u = (i % w) / w - 0.5, v = Math.floor(i / w) / h - 0.5;
+        n++; su += u; sv += v; suu += u * u; suv += u * v; svv += v * v;
+        for (let c = 0; c < 3; c++) { const q = d[i * 4 + c]; t[c][0] += q; t[c][1] += q * u; t[c][2] += q * v; }
+      }
+      const det3 = (a, b, c) => a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+      const A = [n, su, sv], B = [su, suu, suv], C = [sv, suv, svv], D = det3(A, B, C) || 1;
+      return t.map(q => [
+        det3([q[0], su, sv], [q[1], suu, suv], [q[2], suv, svv]) / D,
+        det3([n, q[0], sv], [su, q[1], suv], [sv, q[2], svv]) / D,
+        det3([n, su, q[0]], [su, suu, q[1]], [sv, suv, q[2]]) / D,
+      ]);
+    };
+    const distance = (planes, i) => {
+      const u = (i % w) / w - 0.5, v = Math.floor(i / w) / h - 0.5;
+      let s = 0;
+      for (let c = 0; c < 3; c++) {
+        const e = d[i * 4 + c] - planes[c][0] - planes[c][1] * u - planes[c][2] * v;
+        s += (c === 0 ? 0.30 : c === 1 ? 0.59 : 0.11) * e * e;
+      }
+      return Math.sqrt(s);
+    };
+    let planes = fit(ring);
+    const ranked = ring.map(i => [distance(planes, i), i]).sort((a, b) => a[0] - b[0]);
+    planes = fit(ranked.slice(0, Math.ceil(ranked.length * 0.8)).map(r => r[1]));
+    const field = new Float32Array(w * h);
+    for (let i = 0; i < field.length; i++) field[i] = distance(planes, i);
+    const spread = ring.map(i => field[i]).sort((a, b) => a - b);
+    return { field, noise: spread[Math.floor(spread.length * 0.8)] };
+  }
+
+  // The straight line that most of points agree on: [nx, ny, c] with
+  // nx·x + ny·y = c, or null.
+  function dominantLine(points) {
+    if (points.length < 20) return null;
+    const pick = [], n = Math.min(36, points.length);
+    for (let i = 0; i < n; i++) pick.push(points[Math.floor((i + 0.5) * points.length / n)]);
+    let best = null, bestCount = 0;
+    const inliers = l => points.filter(p => Math.abs(l[0] * p[0] + l[1] * p[1] - l[2]) <= DETECT.tolerance);
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 4; j < n; j++) {
+        const dx = pick[j][0] - pick[i][0], dy = pick[j][1] - pick[i][1], len = Math.hypot(dx, dy);
+        if (len < 12) continue;
+        const nx = -dy / len, ny = dx / len, c = nx * pick[i][0] + ny * pick[i][1];
+        let count = 0;
+        for (const p of points) if (Math.abs(nx * p[0] + ny * p[1] - c) <= DETECT.tolerance) count++;
+        if (count > bestCount) { bestCount = count; best = [nx, ny, c]; }
+      }
+    }
+    if (!best) return null;
+    // Refit through the inliers (total least squares), twice.
+    for (let pass = 0; pass < 2; pass++) {
+      const on = inliers(best);
+      let mx = 0, my = 0, xx = 0, xy = 0, yy = 0;
+      for (const p of on) { mx += p[0]; my += p[1]; }
+      mx /= on.length; my /= on.length;
+      for (const p of on) { const x = p[0] - mx, y = p[1] - my; xx += x * x; xy += x * y; yy += y * y; }
+      const angle = 0.5 * Math.atan2(2 * xy, xx - yy), nx = -Math.sin(angle), ny = Math.cos(angle);
+      best = [nx, ny, nx * mx + ny * my];
+    }
+    return { line: best, on: inliers(best) };
+  }
+
+  const crossing = (a, b) => {
+    const det = a[0] * b[1] - a[1] * b[0];
+    return Math.abs(det) < 1e-6 ? null : [(a[2] * b[1] - a[1] * b[2]) / det, (a[0] * b[2] - a[2] * b[0]) / det];
+  };
+
+  // Fit one straight line to each side of a blob and intersect them. A side
+  // only counts where the blob's edge really runs along the line, so a blob
+  // with a step in it (a type line and a lower power/toughness box, say) is
+  // reported with a weak side instead of a slanted crop.
+  function blobQuad(labels, label, w, h) {
+    const left = [], right = [], top = [], bottom = [];
+    for (let y = 1; y < h - 1; y++) {
+      let a = -1, b = -1;
+      for (let x = 0; x < w; x++) if (labels[y * w + x] === label) { if (a < 0) a = x; b = x; }
+      if (a > 0) left.push([a, y]);
+      if (b >= 0 && b < w - 1) right.push([b, y]);
+    }
+    for (let x = 1; x < w - 1; x++) {
+      let a = -1, b = -1;
+      for (let y = 0; y < h; y++) if (labels[y * w + x] === label) { if (a < 0) a = y; b = y; }
+      if (a > 0) top.push([x, a]);
+      if (b >= 0 && b < h - 1) bottom.push([x, b]);
+    }
+    const sides = [top, right, bottom, left].map(dominantLine);
+    if (sides.some(s => !s)) return null;
+    const [t, r, b, l] = sides.map(s => s.line);
+    const corners = [crossing(t, l), crossing(t, r), crossing(b, r), crossing(b, l)];
+    if (corners.some(c => !c || c[0] < -0.05 * w || c[0] > 1.05 * w || c[1] < -0.05 * h || c[1] > 1.05 * h) || !isConvex(corners)) return null;
+    const support = sides.map((s, i) => {
+      const p = corners[i], q = corners[(i + 1) % 4], len = dist(p, q), ux = (q[0] - p[0]) / len, uy = (q[1] - p[1]) / len;
+      const bins = Math.max(8, Math.round(len / 4)), hit = new Uint8Array(bins);
+      for (const o of s.on) {
+        const k = Math.floor(((o[0] - p[0]) * ux + (o[1] - p[1]) * uy) / len * bins);
+        if (k >= 0 && k < bins) hit[k] = 1;
+      }
+      return hit.reduce((a, v) => a + v, 0) / bins;
+    });
+    return { corners, support };
+  }
+
+  // How much else stands out close around a quad, as a share of its area. Text
+  // or a box just outside it means the quad is only part of a card.
+  function strayShare(mask, corners, landscape, w, h) {
+    const reach = landscape ? 1.8 : 1.14; // a sideways quad may be the art box of an upright card, so look further
+    const cx = corners.reduce((a, c) => a + c[0], 0) / 4, cy = corners.reduce((a, c) => a + c[1], 0) / 4;
+    const inside = (x, y, grow) => {
+      for (let i = 0; i < 4; i++) {
+        const a = corners[i], b = corners[(i + 1) % 4];
+        const ax = cx + (a[0] - cx) * grow, ay = cy + (a[1] - cy) * grow, bx = cx + (b[0] - cx) * grow, by = cy + (b[1] - cy) * grow;
+        if ((bx - ax) * (y - ay) - (by - ay) * (x - ax) < 0) return false;
+      }
+      return true;
+    };
+    let near = 0, nearArea = 0, far = 0, farArea = 0, within = 0;
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        const on = mask[y * w + x];
+        if (inside(x, y, 1.03)) within++;
+        else if (inside(x, y, reach)) { nearArea++; near += on; }
+        else { farArea++; far += on; }
+      }
+    }
+    // A patterned table is as busy far away as it is close by; that is not card content.
+    if (!landscape && farArea && near / Math.max(1, nearArea) < 2 * far / farArea) return 0;
+    return near / Math.max(1, within);
+  }
+
+  // Size, shape and side checks for a quad in small-copy pixels.
+  function gradeQuad({ corners, support }, w, h) {
+    const [tl, tr, br, bl] = corners;
+    const across = (dist(tl, tr) + dist(bl, br)) / 2, down = (dist(tl, bl) + dist(tr, br)) / 2;
+    const ratio = Math.max(across, down) / Math.min(across, down);
+    const heading = (p, q) => Math.atan2(q[1] - p[1], q[0] - p[0]) * 180 / Math.PI;
+    const skew = Math.max(Math.abs(heading(tl, tr) - heading(bl, br)), Math.abs(heading(tl, bl) - heading(tr, br)), Math.abs(heading(tl, bl) - heading(tl, tr) - 90));
+    const mean = support.reduce((a, v) => a + v, 0) / 4;
+    const area = across * down;
+    const ok = area >= DETECT.minArea * w * h && ratio >= DETECT.minRatio && ratio <= DETECT.maxRatio && skew <= DETECT.skew
+      && Math.min(...support) >= DETECT.support && mean >= DETECT.meanSupport;
+    return { ok, area, mean, landscape: across > down };
+  }
+
+  // { corners: [tl, tr, br, bl] in source pixels, landscape, sure }, or null.
+  // sure is false when a card-like shape was seen but its edges did not check
+  // out: use it as a starting point for the corner handles, never as a crop.
   function findCardQuad(img) {
     const { w: iw, h: ih } = sourceSize(img);
     const w = Math.min(DETECT.width, iw), h = Math.max(2, Math.round(ih * (w / iw)));
-    const d = drawScaled(img, 0, 0, iw, ih, w, h).getContext('2d').getImageData(0, 0, w, h).data;
-    const rx = Math.max(1, Math.round(w * DETECT.ring)), ry = Math.max(1, Math.round(h * DETECT.ring));
-    const rs = [], gs = [], bs = [];
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        if (x >= rx && x < w - rx && y >= ry && y < h - ry) continue;
-        const p = (y * w + x) * 4;
-        rs.push(d[p]); gs.push(d[p + 1]); bs.push(d[p + 2]);
+    const id = drawScaled(img, 0, 0, iw, ih, w, h).getContext('2d').getImageData(0, 0, w, h);
+    const d = smooth(id.data, w, h);
+    const { field, noise } = fitBackground(d, w, h);
+    let best = null, guess = null;
+    for (const step of DETECT.steps) {
+      if (step < noise * DETECT.noise) break;
+      let mask = new Uint8Array(w * h);
+      for (let i = 0; i < mask.length; i++) mask[i] = field[i] > step ? 1 : 0;
+      mask = morph(morph(mask, w, h, false), w, h, true); // open
+      mask = morph(morph(mask, w, h, true), w, h, false); // close
+      const { labels, label, size } = largestComponent(mask, w, h);
+      if (size < DETECT.minBlob * w * h) continue;
+      const quad = blobQuad(labels, label, w, h);
+      if (!quad) continue;
+      const grade = gradeQuad(quad, w, h);
+      if (grade.ok) grade.ok = strayShare(mask, quad.corners, grade.landscape, w, h) <= DETECT.stray;
+      // Prefer the largest shape that checks out: looser steps add the frame.
+      if (grade.ok) { if (!best || grade.area > best.area * 1.05) best = { ...quad, ...grade }; }
+      else if (!guess || grade.mean > guess.mean) guess = { ...quad, ...grade };
+    }
+    const found = best || guess;
+    if (!found) return null;
+    const sx = iw / w, sy = ih / h;
+    return { corners: found.corners.map(([x, y]) => [(x + 0.5) * sx, (y + 0.5) * sy]), landscape: found.landscape, sure: !!best };
+  }
+
+  // 5×5 box blur of the RGB channels: a woven mat or table grain averages out.
+  function smooth(src, w, h) {
+    const out = new Float32Array(w * h * 4), tmp = new Float32Array(w * h * 4), r = 2;
+    for (const [from, to, dx, dy] of [[src, tmp, 1, 0], [tmp, out, 0, 1]]) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          for (let c = 0; c < 3; c++) {
+            let a = 0;
+            for (let k = -r; k <= r; k++) a += from[(Math.min(h - 1, Math.max(0, y + k * dy)) * w + Math.min(w - 1, Math.max(0, x + k * dx))) * 4 + c];
+            to[(y * w + x) * 4 + c] = a / (2 * r + 1);
+          }
+        }
       }
     }
-    const br = median(rs), bg = median(gs), bb = median(bs);
-    const t2 = DETECT.threshold * DETECT.threshold;
-    let mask = new Uint8Array(w * h);
-    for (let i = 0, p = 0; i < mask.length; i++, p += 4) {
-      const dr = d[p] - br, dg = d[p + 1] - bg, db = d[p + 2] - bb;
-      mask[i] = 0.30 * dr * dr + 0.59 * dg * dg + 0.11 * db * db > t2 ? 1 : 0;
-    }
-    mask = morph(morph(mask, w, h, false), w, h, true); // open
-    mask = morph(morph(mask, w, h, true), w, h, false); // close
-    const { labels, label, size, others } = largestComponent(mask, w, h, Math.round(DETECT.minBlob * w * h));
-    if (!size) return null;
-    let tl, tr, brc, bl, minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
-    for (let i = 0; i < labels.length; i++) {
-      if (labels[i] !== label) continue;
-      const x = i % w, y = (i - x) / w;
-      // A component cut off by the frame has no trustworthy corners.
-      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) return null;
-      if (x + y < minSum) { minSum = x + y; tl = [x, y]; }
-      if (x + y > maxSum) { maxSum = x + y; brc = [x, y]; }
-      if (x - y > maxDiff) { maxDiff = x - y; tr = [x, y]; }
-      if (x - y < minDiff) { minDiff = x - y; bl = [x, y]; }
-    }
-    if (filledArea(labels, label, w, h) < DETECT.minArea * w * h) return null;
-    const quad = [tl, tr, brc, bl];
-    if (!isConvex(quad)) return null;
-    // Long side over short side, in either orientation.
-    const ratio = (dist(tl, bl) + dist(tr, brc)) / (dist(tl, tr) + dist(bl, brc));
-    const landscape = ratio < 1, aspect = landscape ? 1 / ratio : ratio;
-    if (!(aspect >= DETECT.minRatio && aspect <= DETECT.maxRatio)) return null;
-    // A landscape blob with text and symbols around it is most likely the art
-    // box of a card that fills the frame, not a landscape card on a table.
-    if (landscape && others >= DETECT.maxOthers) return null;
-    return { corners: quad.map(([x, y]) => [(x + 0.5) * (iw / w), (y + 0.5) * (ih / h)]), landscape, others };
+    return out;
   }
 
   // Homography taking the w×h rectangle onto quad [tl, tr, br, bl] (8×8 Gaussian elimination).
@@ -426,12 +574,22 @@
     return out;
   }
 
-  // Straightened, upright card canvas: 900×1200 for a portrait card, 1200×900
-  // for a landscape one (SWU leaders and bases). null when no card is found.
-  function detectCard(img) {
-    const found = findCardQuad(img);
-    if (!found) return null;
-    return found.landscape ? warpQuad(img, found.corners, CARD_H, CARD_W) : warpQuad(img, found.corners, CARD_W, CARD_H);
+  // Straightened, upright card canvas from four corners [tl, tr, br, bl] in
+  // image pixels: 900×1200 for a portrait card, 1200×900 for a landscape one
+  // (SWU leaders and bases). null when the corners cross, mirror the
+  // card, or enclose next to nothing.
+  function straightenCard(img, corners) {
+    const { w: iw, h: ih } = sourceSize(img), [tl, tr, br, bl] = corners;
+    const across = dist(tl, tr) + dist(bl, br), down = dist(tl, bl) + dist(tr, br);
+    const turn = corners.reduce((a, p, i) => a + p[0] * corners[(i + 1) % 4][1] - corners[(i + 1) % 4][0] * p[1], 0);
+    if (!isConvex(corners) || turn <= 0 || across * down < 0.02 * iw * ih) return null;
+    return across > down ? warpQuad(img, corners, CARD_H, CARD_W) : warpQuad(img, corners, CARD_W, CARD_H);
+  }
+
+  // The straightened card, or null when no card was found with clean edges.
+  // Pass found to reuse a findCardQuad result.
+  function detectCard(img, found = findCardQuad(img)) {
+    return found && found.sure ? straightenCard(img, found.corners) : null;
   }
 
   // 90° counterclockwise: the card's top-left ends up bottom-left.
@@ -443,7 +601,7 @@
   }
 
   // Remove a solid dark frame. Each side scans inward (allowing ~1% of stray
-  // edge lines first), caps at 12%, skips anything under 1.5% (borderless
+  // edge lines first), caps at 7%, skips anything under 1.5% (borderless
   // cards), and gives 1.5% back so art that bleeds into the frame is kept.
   function trimBorder(canvas) {
     const w = canvas.width, h = canvas.height;
@@ -496,14 +654,14 @@
   // Photo → 300×400 palette image. crop 'auto': detect → trim → fit → dither,
   // falling back to the center crop when no card is found. crop 'full': the
   // center crop (port of ImageProcessor.preparePhoto). Pass `card` to reuse a
-  // detectCard result.
-  function preparePhoto(img, { crop = 'auto', card } = {}) {
+  // detectCard result, and trim: false to keep the card's edge as marked.
+  function preparePhoto(img, { crop = 'auto', card, trim = true } = {}) {
     if (crop === 'auto') {
       const straight = card === undefined ? detectCard(img) : card;
       if (straight) {
         // A landscape card is trimmed upright, then turned counterclockwise into
         // portrait; the Rotate 90° export turns it back for a landscape badge.
-        let trimmed = trimBorder(straight);
+        let trimmed = trim ? trimBorder(straight) : straight;
         if (trimmed.width > trimmed.height) trimmed = rotateCounterclockwise(trimmed);
         const fit = fitToCard(trimmed);
         return ditherRegion(fit, { x: 0, y: 0, w: fit.width, h: fit.height });
@@ -722,5 +880,5 @@
     } finally { URL.revokeObjectURL(url); }
   }
 
-  window.CDPipeline = { W, H, PALETTE, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, makeCanvas, drawScaled, inspectImage, detectCard, findCardQuad, trimBorder, fitToCard, preparePhoto, prepareForOcr, prepareCorner, buildTextCard, rotateCanvas, canvasToPngBytes, bytesToCanvas };
+  window.CDPipeline = { W, H, PALETTE, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, makeCanvas, drawScaled, inspectImage, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, preparePhoto, prepareForOcr, prepareCorner, buildTextCard, rotateCanvas, canvasToPngBytes, bytesToCanvas };
 })();
