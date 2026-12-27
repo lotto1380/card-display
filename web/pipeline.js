@@ -901,24 +901,34 @@
     for (let i = 0, p = 0; i < n; i++, p += 4) y0[i] = lum(d[p], d[p + 1], d[p + 2]);
     const sorted = Float64Array.from(y0).sort(), white = Math.max(120, sorted[Math.floor(n * 0.99)]), black = sorted[Math.floor(n * 0.01)];
     // The paper under the print: a closing fills in strokes, dark on light.
-    const slide = (src, r, pick) => {
-      const pass = (a, step, len, lines, lead) => {
-        const o = new Float64Array(n);
-        for (let l = 0; l < lines; l++) for (let k = 0; k < len; k++) {
-          let v = a[l * lead + k * step];
-          for (let j = Math.max(0, k - r); j <= Math.min(len - 1, k + r); j++) v = pick(v, a[l * lead + j * step]);
-          o[l * lead + k * step] = v;
+    // slide: each pixel becomes the darkest (or with up, the lightest) one within
+    // r pixels, across and then down. Plain compares over whole rows, for speed.
+    const slide = (src, r, up) => {
+      const across = new Float64Array(n), out = new Float64Array(n);
+      for (let y = 0; y < h; y++) for (let x = 0, row = y * w; x < w; x++) {
+        let v = src[row + x];
+        const end = row + Math.min(w - 1, x + r);
+        if (up) { for (let j = row + Math.max(0, x - r); j <= end; j++) if (src[j] > v) v = src[j]; }
+        else for (let j = row + Math.max(0, x - r); j <= end; j++) if (src[j] < v) v = src[j];
+        across[row + x] = v;
+      }
+      for (let y = 0; y < h; y++) {
+        const row = y * w, last = Math.min(h - 1, y + r);
+        for (let x = 0; x < w; x++) out[row + x] = across[row + x];
+        for (let k = Math.max(0, y - r); k <= last; k++) {
+          const from = k * w;
+          if (up) { for (let x = 0; x < w; x++) if (across[from + x] > out[row + x]) out[row + x] = across[from + x]; }
+          else for (let x = 0; x < w; x++) if (across[from + x] < out[row + x]) out[row + x] = across[from + x];
         }
-        return o;
-      };
-      return pass(pass(src, 1, w, h, w), w, h, w, 1);
+      }
+      return out;
     };
-    const paper = boxBlur2(slide(slide(slide(y0, 1, Math.min), 5, Math.max), 4, Math.min), w, h, 1);
+    const paper = boxBlur2(slide(slide(slide(y0, 1, false), 5, true), 4, false), w, h, 1);
     const wide = boxBlur2(paper, w, h, 3), pale = new Uint8Array(n), chroma = i => Math.max(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]) - Math.min(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]);
     for (let i = 0; i < n; i++) pale[i] = paper[i] > PAPER.light * white && Math.abs(paper[i] - wide[i]) < PAPER.step ? 1 : 0;
     // Print next to its paper (1 is paper), sharpened, and the darkest stroke within 6 pixels.
     const ratio = y0.map((v, i) => Math.min(1.05, v / Math.max(1, paper[i]))), soft = boxBlur2(ratio, w, h, 1);
-    const share = ratio.map((v, i) => v + 0.8 * (v - soft[i])), deep = slide(ratio, 6, Math.min);
+    const share = ratio.map((v, i) => v + 0.8 * (v - soft[i])), deep = slide(ratio, 6, false);
     const cleaned = new Uint8Array(n), stack = new Int32Array(n), boxes = [];
     const clean = (pale, tallest) => {
       const seen = new Uint8Array(n);
