@@ -520,6 +520,7 @@
     if (view.width !== photo.width || view.height !== photo.height || !state.review.editorDrawn) {
       view.width = photo.width; view.height = photo.height;
       view.getContext('2d').drawImage(photo, 0, 0);
+      view.parentElement.style.setProperty('--photo-ratio', photo.width / photo.height);
       state.review.editorDrawn = true;
     }
     placeHandles();

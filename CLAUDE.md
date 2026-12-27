@@ -54,7 +54,7 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 ## Commands
 
 ```sh
-cd web && npm install && npm test      # 121 checks: contract, auto-crop, crop safety, tilt, glare, text boxes, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
+cd web && npm install && npm test      # 122 checks: contract, auto-crop, crop safety, tilt, glare, text boxes, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
 cd web && npm run serve                 # http://localhost:8080
 cd web && npm run icons                 # regenerate icons/ with headless Chromium
 ```
@@ -85,7 +85,8 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   starting point for the corner handles, never a crop: `detectCard` returns null for it.
 - With no sure card the review opens on Corners, never on Full frame: `state.review.unmarked`
   keeps Confirm disabled until the user moves a handle, accepts the corners, or picks Full frame.
-  `scrollToEditor` then brings the photo and its four handles on screen.
+  `scrollToEditor` then brings the photo and its four handles on screen. `.corner-stage` limits
+  the photo's height so the note and The corners are right fit on a 390 × 664 screen too.
 - Corners editor (review screen, `data-crop="manual"`): four handles, dragged or nudged
   with the arrow keys; `straightenCard` warps from them. A manual crop skips the border
   trim (`preparePhoto` `trim: false`): what the user marks is exactly what is used. The

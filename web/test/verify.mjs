@@ -841,6 +841,8 @@ const opened = await touchPage.evaluate(() => {
   return { shown, photo: [Math.round(photo.top), Math.round(photo.bottom)], room: [Math.round(bar), innerHeight] };
 });
 check('no card found: the review opens with all four handles on a phone screen', opened.shown.length === 4 && opened.shown.every(Boolean) && opened.photo[0] - 22 >= opened.room[0] && opened.photo[1] + 22 <= opened.room[1], JSON.stringify(opened));
+const okButton = await touchPage.evaluate(() => { const b = document.getElementById('btn-corner-ok').getBoundingClientRect(), n = document.getElementById('crop-note').getBoundingClientRect(), bar = document.querySelector('.topbar').getBoundingClientRect().bottom; return { note: [Math.round(n.top), Math.round(n.bottom)], button: [Math.round(b.top), Math.round(b.bottom)], room: [Math.round(bar), innerHeight] }; });
+check('no card found: the note and The corners are right show fully too', okButton.note[0] >= okButton.room[0] && okButton.button[0] > okButton.note[1] && okButton.button[1] <= okButton.room[1], JSON.stringify(okButton));
 await touchPage.screenshot({ path: resolve(outDir, 'corners-opened.png') });
 await touchContext.close();
 

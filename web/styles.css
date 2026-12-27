@@ -171,7 +171,9 @@ p { margin: 0; }
 .seg-group button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
 .seg-group button[disabled] { opacity: 0.45; cursor: not-allowed; }
 .corner-editor { display: grid; justify-items: center; gap: 10px; width: 100%; }
-.corner-stage { position: relative; width: min(calc(100% - 44px), 420px); margin: 22px 0; user-select: none; -webkit-user-select: none; }
+/* The photo is only as tall as leaves room for the note above it and the button
+   below (260px with the title bar), so both show with the handles on a phone. */
+.corner-stage { position: relative; width: min(calc(100% - 44px), 420px, max(200px, calc((100svh - 260px) * var(--photo-ratio, 0.75)))); margin: 22px 0; user-select: none; -webkit-user-select: none; }
 #corner-photo { display: block; width: 100%; height: auto; border-radius: 4px; }
 #corner-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #corner-shape { fill: none; stroke: var(--accent); stroke-width: 2px; vector-effect: non-scaling-stroke; }
