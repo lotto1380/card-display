@@ -4,9 +4,10 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '0.6.0';
+  const APP_VERSION = '0.8.0';
 
   const { INKS, PALETTE, buildTestPattern, buildTextCard, bytesToCanvas, canvasToPngBytes, convertForPanel, detectCard, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, measureInks, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, straightenCard, trimBorder } = window.CDPipeline;
+  const { checkLight, evenLight, isBlurry, mergeCards, readLight } = window.CDLight;
   const { copyPatterns, exceptClause, mergeCopy, mergeDraft, ocr, parseOcrText } = window.CDOcr;
   const { initStorage, repo, store } = window.CDStorage;
 
@@ -122,6 +123,7 @@
   }
 
   async function openLibrary(game) {
+    if (state.review) endReview(); // left through Settings
     state.game = game;
     state.copy = null;
     $('search').value = '';
@@ -210,7 +212,11 @@
   };
 
   async function openCamera() {
-    show('camera', state.copy && state.copy.scanning ? COPY_STEPS[state.copy.step].title : 'Scan card');
+    const second = !!state.review;
+    show('camera', second ? 'Second photo' : state.copy && state.copy.scanning ? COPY_STEPS[state.copy.step].title : 'Scan card');
+    $('camera-hint').textContent = second
+      ? 'Leave the card where it is. Move the phone a little to one side, so the glare lands somewhere else on the card.'
+      : 'Lay the card on plain white paper with a little of the paper showing on every side. Hold the phone straight above it, out of the lamp light.';
     const msg = $('camera-msg');
     msg.hidden = true;
     $('btn-capture').disabled = false;
@@ -253,23 +259,88 @@
 
   async function processSource(source) {
     if (state.copy && state.copy.scanning) { copyScanned(source); return; }
+    if (state.review) { await addSecondPhoto(source); return; }
     toast('Processing photo…', 8000);
     try {
       const quality = inspectImage(source);
       const found = findCardQuad(source);
-      const card = detectCard(source, found);
+      const straight = detectCard(source, found);
       // Both crops are made now; the corner editor keeps its own copy of the
       // photo in memory until this review ends. Nothing is stored.
-      const outputs = { full: preparePhoto(source, { crop: 'full' }), auto: card ? preparePhoto(source, { card }) : null, manual: null };
+      state.review = {
+        outputs: { full: preparePhoto(source, { crop: 'full' }), auto: null, manual: null }, crop: straight ? 'auto' : 'manual',
+        unmarked: !straight, // no card found: the user marks the corners, or picks Full frame, before saving
+        warnings: quality.warnings, edit: cornerSetup(source, found), autoText: {},
+        cards: {}, light: 'even', second: null, // cards: per crop, the straightened card and how the light fell on it
+      };
+      let card = null;
+      if (straight) {
+        // Judge the card alone: white paper around it is neither glare nor blur.
+        state.review.warnings = isBlurry(straight) ? ['The image may be blurry. Hold the phone steady and retake it.'] : [];
+        state.review.cards.auto = { straight, light: readLight(source, found.corners) };
+        card = finishCard('auto');
+      }
       // OCR reads the straightened card when there is one.
-      const ocrCanvas = prepareForOcr(card || source);
-      const ocrCorner = card && card.height > card.width ? prepareCorner(card) : null; // P/T sits bottom-right on portrait cards
-      state.review = { outputs, crop: card ? 'auto' : 'full', warnings: quality.warnings, ocrCanvas, ocrCorner, edit: cornerSetup(source, found), autoText: {} };
+      state.review.ocrCanvas = prepareForOcr(card || source);
+      state.review.ocrCorner = card && card.height > card.width ? prepareCorner(card) : null; // P/T sits bottom-right on portrait cards
       $('toast').hidden = true;
       openReview();
     } catch (e) {
+      endReview();
       toast('That photo could not be processed.');
     }
+  }
+
+  // Straightened card → even light → second photo → output, for one crop. Runs
+  // again when the light switch, the corners or the second photo change.
+  function finishCard(kind) {
+    const { cards, light, second, outputs, edit } = state.review, entry = cards[kind];
+    const evened = light === 'even' ? evenLight(entry.straight, entry.light) : entry.straight;
+    let card = evened;
+    entry.filled = null;
+    if (second) {
+      const other = light === 'even' ? evenLight(second.straight, second.light) : second.straight;
+      const merged = mergeCards(evened, other, light === 'even' && !!entry.light && !!second.light);
+      if (merged) { card = merged.card; entry.filled = merged.filled; }
+    }
+    entry.changed = light === 'shot' ? evenLight(entry.straight, entry.light) !== entry.straight : evened !== entry.straight;
+    entry.warnings = checkLight(card, entry.light, evened !== entry.straight, entry.filled !== null);
+    outputs[kind] = preparePhoto(edit.photo, { card, trim: kind === 'auto' });
+    return card;
+  }
+
+  // Both crops again, then the text of the one on screen.
+  function refinish() {
+    const { cards, crop } = state.review;
+    let shown = null;
+    for (const kind of Object.keys(cards)) { const card = finishCard(kind); if (kind === crop) shown = card; }
+    drawReview();
+    if (shown) readReviewText(prepareForOcr(shown), shown.height > shown.width ? prepareCorner(shown) : null);
+  }
+
+  // A second photo of the card under review, taken from a slightly different
+  // angle. Kept only when it shows the same card.
+  async function addSecondPhoto(source) {
+    const review = state.review;
+    show('review', 'Review');
+    toast('Combining the two photos…', 8000);
+    await new Promise(r => setTimeout(r, 30)); // let the message appear first
+    if (state.review !== review) return;
+    let problem = '';
+    try {
+      const found = findCardQuad(source);
+      const straight = found && straightenCard(source, found.corners);
+      if (!straight) problem = 'No card edges found in the second photo. Put the card on plain white paper and try again.';
+      else {
+        review.second = { straight, light: readLight(source, found.corners) };
+        refinish();
+        if (review.cards[review.crop].filled === null) problem = 'The second photo does not line up with the first. Take it from almost the same spot and try again.';
+      }
+    } catch (e) { problem = 'That photo could not be processed.'; }
+    $('toast').hidden = true;
+    if (!problem) return;
+    if (review.second) { review.second = null; refinish(); }
+    toast(problem, 6000);
   }
 
   function reviewCanvas() { return state.review.outputs[state.review.crop]; }
@@ -278,25 +349,40 @@
     const { outputs, crop } = state.review;
     for (const b of document.querySelectorAll('[data-crop]')) b.setAttribute('aria-pressed', String(b.dataset.crop === crop));
     $('btn-crop-auto').disabled = !outputs.auto;
-    $('crop-note').textContent = crop === 'manual' ? 'Cropped to your corners.'
+    $('btn-corner-ok').hidden = !state.review.unmarked;
+    $('btn-confirm').disabled = crop === 'manual' && (state.review.unmarked || !outputs.manual);
+    $('crop-note').textContent = crop === 'manual' ? (state.review.unmarked ? 'No clear card edge found. Drag the four handles onto the card’s corners, or tap Full frame to keep the whole photo.' : 'Cropped to your corners.')
       : crop === 'auto' ? 'Card found and straightened. If an edge is off, tap Corners.'
-      : outputs.auto ? 'This is the full frame.'
-      : 'No clear card edge found, so this is the full frame. Tap Corners to mark the card yourself.';
+      : 'This is the whole photo, with everything around the card. Tap Corners to mark the card.';
     $('corner-editor').hidden = crop !== 'manual';
+    const { cards, light, second } = state.review, entry = cards[crop];
+    $('light-row').hidden = !(entry && entry.changed);
+    for (const b of document.querySelectorAll('[data-light]')) b.setAttribute('aria-pressed', String(b.dataset.light === light));
+    $('btn-second').hidden = !entry;
+    $('btn-second').textContent = second ? 'Go back to one photo' : 'Remove glare with a second photo';
+    const note = $('second-note');
+    note.hidden = !(entry && second);
+    if (entry && second) {
+      note.textContent = entry.filled === null ? 'The second photo does not line up with this crop, so it is not used.'
+        : entry.filled < 0.005 ? 'Two photos combined. The first one had no glare to fill in.'
+        : 'Two photos combined. Glare in the first is filled in from the second.';
+    }
+    drawWarnings();
     if (reviewCanvas()) $('review-canvas').getContext('2d').drawImage(reviewCanvas(), 0, 0);
   }
   for (const b of document.querySelectorAll('[data-crop]')) {
     b.addEventListener('click', () => {
       if (!state.review || b.disabled) return;
       state.review.crop = b.dataset.crop;
-      $('btn-confirm').disabled = false;
       drawReview();
       if (b.dataset.crop === 'manual') openCornerEditor();
     });
   }
 
-  function openReview() {
-    const { warnings } = state.review;
+  // The photo's own warnings, then those for the crop on screen.
+  function drawWarnings() {
+    const { cards, crop } = state.review, entry = cards[crop];
+    const warnings = [...state.review.warnings, ...(entry ? entry.warnings : [])];
     const warn = $('review-warn');
     if (warnings.length) {
       warn.replaceChildren();
@@ -305,13 +391,39 @@
       for (const w of warnings) { const p = document.createElement('p'); p.textContent = w; warn.append(p); }
       warn.hidden = false;
     } else warn.hidden = true;
+  }
+  for (const b of document.querySelectorAll('[data-light]')) {
+    b.addEventListener('click', () => {
+      if (!state.review || state.review.light === b.dataset.light) return;
+      state.review.light = b.dataset.light;
+      refinish();
+    });
+  }
+  $('btn-second').addEventListener('click', () => {
+    if (!state.review) return;
+    if (state.review.second) { state.review.second = null; refinish(); return; }
+    state.ocrJob++;
+    openCamera();
+  });
+
+  function openReview() {
     drawReview();
     $('f-name').value = ''; $('f-type').value = ''; $('f-rules').value = ''; $('f-pt').value = '';
     show('review', 'Review');
     const { ocrCanvas, ocrCorner } = state.review;
     state.review.ocrCanvas = state.review.ocrCorner = null;
-    $('btn-confirm').disabled = false;
     readReviewText(ocrCanvas, ocrCorner);
+    if (state.review.crop === 'manual') { openCornerEditor(); scrollToEditor(); }
+  }
+
+  // No card found: bring the whole photo with its handles on screen, below the
+  // sticky title bar, and the note above it too where there is room.
+  function scrollToEditor() {
+    const bar = document.querySelector('.topbar').offsetHeight + 8;
+    const note = $('crop-note').getBoundingClientRect(), stage = document.querySelector('.corner-stage').getBoundingClientRect();
+    const half = handles[0].offsetHeight / 2; // a handle on the photo's edge sticks out this far
+    const top = stage.bottom + half - note.top + bar <= window.innerHeight ? note.top : stage.top - half;
+    window.scrollTo(0, window.scrollY + top - bar);
   }
 
   // Read the card text into the review fields. On a second reading, a field
@@ -321,9 +433,11 @@
     const review = state.review;
     runOcr(ocrCanvas, ocrCorner, '', async parsed => {
       if (state.review !== review) return;
-      for (const id of Object.values(REVIEW_FIELDS)) if (review.autoText[id] !== undefined && $(id).value === review.autoText[id]) $(id).value = '';
+      const ids = Object.values(REVIEW_FIELDS);
+      for (const id of ids) if (review.autoText[id] !== undefined && $(id).value === review.autoText[id]) $(id).value = '';
+      const open = ids.filter(id => !$(id).value.trim()); // the rest holds what the user typed
       await fillFields(parsed, REVIEW_FIELDS);
-      for (const id of Object.values(REVIEW_FIELDS)) review.autoText[id] = $(id).value;
+      for (const id of ids) if (open.includes(id)) review.autoText[id] = $(id).value; else delete review.autoText[id];
     });
   }
 
@@ -376,6 +490,7 @@
   function moveCorner(i, x, y) {
     const { photo, corners } = state.review.edit;
     corners[i] = [Math.min(photo.width, Math.max(0, x)), Math.min(photo.height, Math.max(0, y))];
+    state.review.unmarked = false;
     placeHandles();
   }
 
@@ -386,14 +501,16 @@
     if (!review) return;
     const card = straightenCard(review.edit.photo, review.edit.corners);
     $('corner-note').textContent = card ? 'Drag each handle onto a corner of the card.' : 'Those corners cross or are too close together. Drag them apart.';
-    $('btn-confirm').disabled = !card;
-    if (!card) { review.outputs.manual = null; return; }
-    review.outputs.manual = preparePhoto(review.edit.photo, { card, trim: false });
+    if (!card) { review.outputs.manual = null; delete review.cards.manual; $('btn-confirm').disabled = true; return; }
+    review.cards.manual = { straight: card, light: readLight(review.edit.photo, review.edit.corners) };
+    // The marked card alone decides: the table around it is neither glare nor blur.
+    review.warnings = isBlurry(card) ? ['The image may be blurry. Hold the phone steady and retake it.'] : [];
+    const finished = finishCard('manual');
     drawReview();
     clearTimeout(cornerTimer);
     cornerTimer = setTimeout(() => {
-      if (state.review !== review || review.crop !== 'manual') return;
-      readReviewText(prepareForOcr(card), card.height > card.width ? prepareCorner(card) : null);
+      if (state.review !== review || review.crop !== 'manual' || review.unmarked) return;
+      readReviewText(prepareForOcr(finished), finished.height > finished.width ? prepareCorner(finished) : null);
     }, 900);
   }
 
@@ -449,6 +566,13 @@
       moveCorner(i, corners[i][0] + step[0] * size, corners[i][1] + step[1] * size);
       applyCorners();
     });
+  });
+
+  // The starting corners already fit the card: accept them as they are.
+  $('btn-corner-ok').addEventListener('click', () => {
+    if (!state.review) return;
+    state.review.unmarked = false;
+    applyCorners();
   });
 
   // Swap opposite corners: the card comes out the other way up.
@@ -548,7 +672,7 @@
       toast('This card image could not be read.');
       return;
     }
-    $('f-rotate').checked = prefs.get('rotate', true); // the 4.2" badge is landscape
+    $('f-rotate').checked = prefs.get('direction', 'upright') === 'sideways'; // EZ Sign shows the 4.2" screen upright
     renderFinalImage();
     const meta = $('final-meta');
     meta.replaceChildren();
@@ -561,6 +685,7 @@
       const dd = document.createElement('dd'); dd.textContent = v;
       meta.append(dt, dd);
     }
+    $('direction-ask').hidden = true;
     $('btn-share').hidden = !transfer.share.isAvailable();
     show('final', record.name);
   }
@@ -575,8 +700,37 @@
     const img = $('final-img');
     img.classList.toggle('landscape', $('f-rotate').checked);
     img.src = currentOutputCanvas().toDataURL('image/png');
+    $('direction-hint').textContent = $('f-rotate').checked
+      ? 'For EZ Sign set to a screen that is wider than tall.'
+      : 'For EZ Sign set to a screen that is taller than wide.';
   }
-  $('f-rotate').addEventListener('change', () => { prefs.set('rotate', $('f-rotate').checked); renderFinalImage(); });
+  function setDirection(sideways) {
+    $('f-rotate').checked = sideways;
+    prefs.set('direction', sideways ? 'sideways' : 'upright');
+    renderFinalImage();
+  }
+  $('f-rotate').addEventListener('change', () => setDirection($('f-rotate').checked));
+
+  // Before the very first export the user says which way the display is set, since
+  // EZ Sign shrinks an image that comes in the wrong direction. After that the
+  // checkbox remembers it. (The older 'rotate' preference is ignored on purpose:
+  // it defaulted to the direction that shrinks.)
+  let pendingSend = null;
+  function sendChecked(adapter, button) {
+    if (prefs.get('direction', null)) { sendWith(adapter, button); return; }
+    pendingSend = [adapter, button];
+    $('direction-ask').hidden = false;
+    $('direction-ask').scrollIntoView({ block: 'center' });
+    $('btn-upright').focus();
+  }
+  for (const [id, sideways] of [['btn-upright', false], ['btn-sideways', true]]) {
+    $(id).addEventListener('click', () => {
+      setDirection(sideways);
+      $('direction-ask').hidden = true;
+      if (pendingSend) sendWith(...pendingSend);
+      pendingSend = null;
+    });
+  }
 
   async function sendWith(adapter, button) {
     button.disabled = true;
@@ -589,8 +743,8 @@
       toast(adapter.id === 'share' ? 'Sharing did not work here. Use Download instead.' : 'Download did not start. Press and hold the image to save it.');
     } finally { button.disabled = false; }
   }
-  $('btn-share').addEventListener('click', () => sendWith(transfer.share, $('btn-share')));
-  $('btn-download').addEventListener('click', () => sendWith(transfer.download, $('btn-download')));
+  $('btn-share').addEventListener('click', () => sendChecked(transfer.share, $('btn-share')));
+  $('btn-download').addEventListener('click', () => sendChecked(transfer.download, $('btn-download')));
 
   $('btn-final-back').addEventListener('click', () => openLibrary(state.game));
   let deleteArmed = false;
@@ -735,7 +889,8 @@
     switch (state.screen) {
       case 'library': show('home'); break;
       case 'camera':
-        if (state.copy && state.copy.scanning) { state.copy.scanning = false; openCopyStep(state.copy.step); }
+        if (state.review) { show('review', 'Review'); drawReview(); } // the second photo was called off
+        else if (state.copy && state.copy.scanning) { state.copy.scanning = false; openCopyStep(state.copy.step); }
         else openLibrary(state.game);
         break;
       case 'review': state.ocrJob++; endReview(); openLibrary(state.game); break;
@@ -769,5 +924,5 @@
   }
 
   // Exposed for the verification script only.
-  window.__cardDisplay = { INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
+  window.__cardDisplay = { checkLight, evenLight, isBlurry, mergeCards, readLight, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, straightenCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
 })();

@@ -297,12 +297,13 @@ const conv = await page.evaluate(() => {
   const shown = document.createElement('canvas'); shown.width = 400; shown.height = 300; shown.getContext('2d').putImageData(pd, 0, 0);
   pg.drawImage(shown, 100, 100, 800, 600);
   const inks = cd.measureInks(photo, [[100, 100], [900, 100], [900, 700], [100, 700]]);
-  return { hash, paper: share(30, 300, 270, 370, white), art: share(30, 60, 270, 200, black), pattern: [pattern.width, pattern.height], inks };
+  const up = cd.buildTestPattern(true);
+  return { hash, paper: share(30, 300, 270, 370, white), art: share(30, 60, 270, 200, black), pattern: [pattern.width, pattern.height, up.width, up.height], inks };
 });
 check('panel conversion matches the shared fixture', conv.hash === 2290165458, String(conv.hash));
 check('blank rules box is solid white (≥ 99%)', conv.paper >= 0.99, conv.paper.toFixed(3));
 check('dark art is lifted off solid black (20–80% black)', conv.art > 0.2 && conv.art < 0.8, conv.art.toFixed(3));
-check('test pattern is 400×300', conv.pattern.join() === '400,300');
+check('test pattern is 400×300 sideways, 300×400 upright', conv.pattern.join() === '400,300,300,400');
 check('calibration recovers red and yellow (±0.02)', [0.602, -0.003, -0.016].every((v, i) => Math.abs(conv.inks.red[i] - v) < 0.02) && [1.2, 0.654, 0.025].every((v, i) => Math.abs(conv.inks.yellow[i] - v) < 0.02), JSON.stringify(conv.inks));
 
 // Calibration page: loads on its own and offers the pattern download.
@@ -311,8 +312,111 @@ const calPage = await browser.newPage({ viewport: { width: 400, height: 800 } })
 calPage.on('pageerror', e => calErrors.push(e.message));
 await calPage.goto(base + 'calibrate.html');
 const [patternDownload] = await Promise.all([calPage.waitForEvent('download', { timeout: 10000 }), calPage.click('#btn-pattern')]);
-check('calibrate.html loads cleanly and offers the pattern download', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png', [patternDownload.suggestedFilename(), ...calErrors].join(' | '));
+const [uprightDownload] = await Promise.all([calPage.waitForEvent('download', { timeout: 10000 }), calPage.click('#btn-pattern-upright')]);
+check('calibrate.html loads cleanly and offers the pattern both ways', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png' && uprightDownload.suggestedFilename() === 'test-pattern_300x400.png', [patternDownload.suggestedFilename(), uprightDownload.suggestedFilename(), ...calErrors].join(' | '));
 await calPage.close();
+
+// Light: evening out, two photos, warnings. Invented card faces only, on made-up tables.
+const light = await page.evaluate(() => {
+  const cd = window.__cardDisplay, W = 900, H = 1200;
+  const make = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+  const face = other => {
+    const c = make(630, 880), g = c.getContext('2d');
+    g.fillStyle = '#0c0c0c'; g.fillRect(0, 0, 630, 880);
+    g.fillStyle = '#d6d8ce'; g.fillRect(30, 30, 570, 56); g.fillRect(30, 500, 570, 50);
+    g.fillStyle = '#26241f'; g.fillRect(34, 92, 562, 402); // art that is dark on purpose
+    g.fillStyle = '#b3261e'; g.fillRect(60, 380, 150, 90);
+    g.fillStyle = '#e8d24a'; g.beginPath(); g.arc(other ? 200 : 430, 230, 90, 0, 7); g.fill();
+    g.fillStyle = '#ece8dc'; g.fillRect(34, 556, 562, 290);
+    g.fillStyle = '#111'; g.font = 'bold 36px Arial'; g.fillText(other ? 'Another Test' : 'Test Card', 46, 72); g.fillText(other ? 'Second Kind' : 'Test Type Line', 46, 538);
+    g.font = '28px Arial';
+    for (let i = 0; i < 6; i++) g.fillText(other ? 'Different words here, line ' + i * 7 : 'Synthetic rules text number ' + i, 50, 600 + i * 42);
+    return c;
+  };
+  // A photo of the face on a table: turned by deg, then lit by light(u, v) and
+  // given a patch of glare at spot (card position, strength). Returns { photo, corners }.
+  const shoot = ({ table = '#e2e0dc', deg = 2, light = () => 1, tint = [1, 1, 1], spot, other, extra, half = 0 } = {}) => {
+    const c = make(W, H), g = c.getContext('2d'), a = deg * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+    g.fillStyle = table; g.fillRect(0, 0, W, H);
+    if (extra) extra(g);
+    g.save(); g.translate(W / 2, H / 2); g.rotate(a + half * Math.PI); g.drawImage(face(other), -315, -440); g.restore();
+    const id = g.getImageData(0, 0, W, H), d = id.data;
+    for (let y = 0, p = 0; y < H; y++) for (let x = 0; x < W; x++, p += 4) {
+      const dx = x - W / 2, dy = y - H / 2, u = (dx * cos + dy * sin) / 630 + 0.5, v = (dy * cos - dx * sin) / 880 + 0.5;
+      const l = light(x / W, y / H);
+      const shine = spot && u > 0 && u < 1 && v > 0 && v < 1 ? 150 * Math.exp(-(((u - spot[0]) / 0.25) ** 2) - ((v - spot[1]) / 0.16) ** 2) : 0;
+      for (let k = 0; k < 3; k++) d[p + k] = d[p + k] * l * tint[k] + shine;
+    }
+    g.putImageData(id, 0, 0);
+    return { photo: c, corners: [[-315, -440], [315, -440], [315, 440], [-315, 440]].map(([x, y]) => [W / 2 + x * cos - y * sin, H / 2 + x * sin + y * cos]) };
+  };
+  window.__shoot = shoot; // the review flow below uses the same photos
+  const card = s => cd.straightenCard(s.photo, s.corners);
+  const even = s => { const c = card(s); return cd.evenLight(c, cd.readLight(s.photo, s.corners)); };
+  // Mean color of a box given in face pixels.
+  const mean = (c, x, y, w, h) => {
+    const k = c.width / 630, m = c.height / 880, d = c.getContext('2d').getImageData(Math.round(x * k), Math.round(y * m), Math.round(w * k), Math.round(h * m)).data, s = [0, 0, 0];
+    for (let p = 0; p < d.length; p += 4) for (let q = 0; q < 3; q++) s[q] += d[p + q];
+    return s.map(v => v / (d.length / 4));
+  };
+  const gap = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  const rules = [470, 570, 110, 260], bar = [330, 36, 250, 44], art = [80, 110, 200, 100], red = [70, 390, 130, 70];
+  const off = (c, ref) => Math.max(...[rules, bar, art, red].map(b => gap(mean(c, ...b), mean(ref, ...b))));
+
+  const clean = card(shoot()), out = {};
+  const plain = shoot();
+  out.untouched = [plain, shoot({ table: '#7a7c80' }), shoot({ table: '#8c5c32' })].every(s => { const c = card(s); return cd.evenLight(c, cd.readLight(s.photo, s.corners)) === c; });
+  const falloff = shoot({ light: (x, y) => 1.05 - 0.7 * (0.75 * y + 0.25 * x) });
+  const top = card(falloff);
+  // Brightest light on the card is just under 1, so compare after matching the title bar.
+  const same = c => { const k = mean(clean, ...bar)[1] / mean(c, ...bar)[1]; return Math.max(...[rules, art].map(b => Math.abs(mean(c, ...b)[1] * k - mean(clean, ...b)[1]))); };
+  out.falloff = [same(top), same(even(falloff))];
+  const shadow = shoot({ light: (x, y) => 1 - 0.5 / (1 + Math.exp(-(y - 0.55) / 0.02)) });
+  out.shadow = [same(card(shadow)), same(even(shadow))];
+  const blue = shoot({ tint: [0.86, 0.97, 1.08] });
+  out.tint = [off(card(blue), clean), off(even(blue), clean)];
+  const phone = shoot({ extra: g => { g.fillStyle = '#1e1e22'; g.fillRect(0, 900, 110, 300); } });
+  out.object = off(even(phone), clean);
+
+  const a = shoot({ spot: [0.7, 0.8] }), b = shoot({ spot: [0.25, 0.3], deg: -4 });
+  const merged = cd.mergeCards(card(a), card(b), true);
+  out.merge = [off(card(a), clean), merged ? off(merged.card, clean) : null];
+  const flipped = cd.mergeCards(card(a), card(shoot({ spot: [0.75, 0.7], half: 1 })), true);
+  out.flipped = flipped ? off(flipped.card, clean) : null;
+  out.stranger = cd.mergeCards(card(a), card(shoot({ other: true })), true);
+
+  const warn = s => { const c = card(s), l = cd.readLight(s.photo, s.corners), e = cd.evenLight(c, l); return cd.checkLight(e, l, e !== c); };
+  out.warnPlain = warn(plain);
+  out.warnGlare = warn(a);
+  out.warnDark = warn(shoot({ light: (x, y) => 1.05 - 0.85 * y }));
+  const soft = make(90, 120); soft.getContext('2d').drawImage(clean, 0, 0, 90, 120);
+  const blurred = make(900, 1200); blurred.getContext('2d').drawImage(soft, 0, 0, 900, 1200);
+  out.blurry = [cd.isBlurry(clean), cd.isBlurry(blurred)];
+  return out;
+});
+check('even light leaves the card untouched on white, gray and brown', light.untouched);
+check('lamp falloff is evened out, dark art stays dark', light.falloff[0] > 50 && light.falloff[1] < 12, light.falloff.map(v => v.toFixed(1)).join(' → '));
+check('a shadow edge across the card is evened out', light.shadow[0] > 60 && light.shadow[1] < 16, light.shadow.map(v => v.toFixed(1)).join(' → '));
+check('bluish light on white paper is corrected', light.tint[0] > 20 && light.tint[1] < 15, light.tint.map(v => v.toFixed(1)).join(' → '));
+check('something dark next to the card is not read as light', light.object < 6, light.object.toFixed(1));
+check('two photos: glare is filled in', light.merge[0] > 25 && light.merge[1] !== null && light.merge[1] < 12, JSON.stringify(light.merge));
+check('two photos: an upside-down second photo still works', light.flipped !== null && light.flipped < 12, String(light.flipped));
+check('two photos: a different card is refused', light.stranger === null);
+check('warnings: none on a good photo, glare named by place, deep shadow named', light.warnPlain.length === 0 && light.warnGlare.length === 1 && /^Glare .*bottom right/.test(light.warnGlare[0]) && /bottom.*much darker/.test(light.warnDark.join()), JSON.stringify([light.warnPlain, light.warnGlare, light.warnDark]));
+check('blur check: sharp passes, blurred fails', light.blurry[0] === false && light.blurry[1] === true, JSON.stringify(light.blurry));
+
+// The upright test pattern measures like the sideways one, also when photographed turned.
+const upright = await page.evaluate(() => {
+  const cd = window.__cardDisplay, pattern = cd.buildTestPattern(true), g = pattern.getContext('2d'), id = g.getImageData(0, 0, 300, 400), d = id.data;
+  const frame = [0, 199 * 300, 150, 200 * 300 + 299].every(i => d[i * 4] === 255 && d[i * 4 + 1] === 0);
+  const panel = { '0,0,0': [52, 46, 43], '255,255,255': [172, 167, 155], '255,0,0': [140, 45, 38], '255,255,0': [186, 140, 50] };
+  for (let p = 0; p < d.length; p += 4) { const q = panel[`${d[p]},${d[p + 1]},${d[p + 2]}`]; d[p] = q[0]; d[p + 1] = q[1]; d[p + 2] = q[2]; }
+  const shown = document.createElement('canvas'); shown.width = 300; shown.height = 400; shown.getContext('2d').putImageData(id, 0, 0);
+  const photo = document.createElement('canvas'); photo.width = 1000; photo.height = 800;
+  const h = photo.getContext('2d'); h.translate(900, 100); h.rotate(Math.PI / 2); h.drawImage(shown, 0, 0, 600, 800);
+  return { frame, inks: cd.measureInks(photo, [[900, 100], [900, 700], [100, 700], [100, 100]]) };
+});
+check('upright pattern has a red frame and measures the same inks', upright.frame && Math.abs(upright.inks.red[0] - 0.602) < 0.02 && Math.abs(upright.inks.yellow[1] - 0.654) < 0.02, JSON.stringify(upright.inks));
 
 // Crop safety: black-framed cards on dark tables. Invented faces only.
 await page.evaluate(() => {
@@ -348,6 +452,59 @@ await page.evaluate(() => {
     return { photo: c, corners };
   };
 });
+
+// Black border on a patterned table: wood grain, lamp light, a shadow. Invented faces only.
+const wood = await page.evaluate(() => {
+  const cd = window.__cardDisplay, S = window.__scenes;
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  // Brown boards with dark streaks and two gaps between boards.
+  S.woodTable = () => {
+    const c = document.createElement('canvas'); c.width = 1200; c.height = 1600;
+    const g = c.getContext('2d');
+    g.fillStyle = '#b06a2a'; g.fillRect(0, 0, 1200, 1600);
+    for (let i = 0; i < 2600; i++) {
+      g.fillStyle = ['#7a4014', '#4a260c', '#dc9440', '#2a170a'][Math.floor(random() * 4)];
+      g.fillRect(random() * 1300 - 100, random() * 1600, 60 + random() * 300, 3 + random() * 12);
+    }
+    g.fillStyle = '#1c120a'; g.fillRect(0, 175, 1200, 9); g.fillRect(0, 1390, 1200, 11);
+    return c;
+  };
+  // Lamp at the upper left, shadow over the bottom, like a phone held over a card.
+  S.lampAndShadow = c => {
+    const g = c.getContext('2d'), id = g.getImageData(0, 0, c.width, c.height), d = id.data;
+    for (let y = 0, p = 0; y < c.height; y++) for (let x = 0; x < c.width; x++, p += 4) {
+      const u = x / c.width, v = y / c.height, l = (1.15 - 0.3 * v) * (1 - 0.55 / (1 + Math.exp(-(v - 0.72) / 0.05))), shine = 55 * Math.exp(-((u - 0.3) ** 2 + (v - 0.3) ** 2) * 9);
+      for (let k = 0; k < 3; k++) d[p + k] = d[p + k] * l + shine;
+    }
+    g.putImageData(id, 0, 0);
+    return c;
+  };
+  S.onWood = (card, degrees) => {
+    const c = S.woodTable(), g = c.getContext('2d'), a = degrees * Math.PI / 180;
+    g.save(); g.translate(600, 800); g.rotate(a); g.drawImage(card, -350, -490); g.restore();
+    return { photo: c, corners: [[-350, -490], [350, -490], [350, 490], [-350, 490]].map(([x, y]) => [600 + x * Math.cos(a) - y * Math.sin(a), 800 + x * Math.sin(a) + y * Math.cos(a)]) };
+  };
+  const off = (s, lit) => {
+    const q = cd.findCardQuad(lit ? S.lampAndShadow(s.photo) : s.photo);
+    return q && q.sure ? Math.max(...q.corners.map((c, i) => Math.hypot(c[0] - s.corners[i][0], c[1] - s.corners[i][1]))) : null;
+  };
+  // A light-bordered card whose dark art box has a card's proportions, sideways.
+  const light = document.createElement('canvas'); light.width = 700; light.height = 980;
+  const g = light.getContext('2d');
+  g.fillStyle = '#efece4'; g.fillRect(0, 0, 700, 980); g.fillStyle = '#1d1f22'; g.fillRect(40, 110, 620, 444);
+  g.fillStyle = '#111'; g.font = '30px Arial'; for (let i = 0; i < 8; i++) g.fillText('Synthetic rules text line ' + i, 50, 620 + i * 42);
+  const art = cd.findCardQuad(S.onWood(light, 2).photo);
+  const empty = cd.findCardQuad(S.lampAndShadow(S.woodTable()));
+  const dark = cd.findCardQuad(S.onTable(S.tokenCard(), '#0d0d0f', 3).photo);
+  return { plain: off(S.onWood(S.tokenCard(), -4)), lit: off(S.onWood(S.tokenCard(), 3), true), card: off(S.onWood(S.card(true), 5), true), art: art && art.sure ? art.landscape : null, empty: !!(empty && empty.sure), dark: !!(dark && dark.sure) };
+});
+const near = v => v !== null && v < 16;
+check('black-bordered card on wood is found', near(wood.plain), String(wood.plain));
+check('black-bordered card on wood under a lamp and a shadow is found', near(wood.lit) && near(wood.card), JSON.stringify([wood.lit, wood.card]));
+check('dark art inside a light border is not taken for the card', wood.art !== true, String(wood.art));
+check('an empty wooden table is not a card', !wood.empty);
+check('black border on a black table is left to the corner handles', !wood.dark);
 const safety = await page.evaluate(() => {
   const cd = window.__cardDisplay, S = window.__scenes;
   const worst = (found, truth) => Math.max(...found.corners.map((p, i) => Math.hypot(p[0] - truth[i][0], p[1] - truth[i][1]))) / 980;
@@ -446,8 +603,15 @@ await page.waitForSelector('#screen-review:not([hidden])', { timeout: 15000 });
 await page.waitForFunction(() => /Text read|No text|not available/.test(document.getElementById('ocr-label').textContent), null, { timeout: 60000 });
 const reviewState = await page.evaluate(() => ({ name: document.getElementById('f-name').value, type: document.getElementById('f-type').value, label: document.getElementById('ocr-label').textContent }));
 check('review screen OCR prefilled the name', /elf warrior/i.test(reviewState.name), JSON.stringify(reviewState));
-const fullFrameState = await page.evaluate(() => ({ full: document.getElementById('btn-crop-full').getAttribute('aria-pressed'), autoDisabled: document.getElementById('btn-crop-auto').disabled, note: document.getElementById('crop-note').textContent }));
-check('no card edge: review defaults to Full frame', fullFrameState.full === 'true' && fullFrameState.autoDisabled, JSON.stringify(fullFrameState));
+const cropState = () => page.evaluate(() => ({ pressed: document.querySelector('[data-crop][aria-pressed="true"]').dataset.crop, autoDisabled: document.getElementById('btn-crop-auto').disabled, editor: !document.getElementById('corner-editor').hidden, save: !document.getElementById('btn-confirm').disabled, note: document.getElementById('crop-note').textContent }));
+const unmarked = await cropState();
+check('no card edge: the corner handles open and saving waits', unmarked.pressed === 'manual' && unmarked.autoDisabled && unmarked.editor && !unmarked.save, JSON.stringify(unmarked));
+await page.click('#btn-corner-ok');
+const accepted = await cropState();
+check('accepting the corners allows saving', accepted.save && await page.isHidden('#btn-corner-ok'), JSON.stringify(accepted));
+await page.click('#btn-crop-full');
+const whole = await cropState();
+check('Full frame keeps the whole photo and says so', whole.pressed === 'full' && whole.save && /whole photo/.test(whole.note), JSON.stringify(whole));
 await page.screenshot({ path: resolve(outDir, 'review.png'), fullPage: true });
 await page.fill('#f-name', 'Elf Warrior');
 await page.click('#btn-confirm');
@@ -580,6 +744,24 @@ const edgePos = await handlePos(touchPage);
 check('touch: handles stay reachable at the photo\'s edges', reachable.every(Boolean) && same(edgePos, ['0% 0%', '100% 0%', '100% 100%', '0% 100%']), JSON.stringify([reachable, edgePos]));
 await touchPage.evaluate(() => document.querySelector('.corner-stage').scrollIntoView({ block: 'center' }));
 await touchPage.screenshot({ path: resolve(outDir, 'corners-touch-edges.png') });
+// No card found, at the height a phone browser leaves free: the review opens
+// with the whole photo on screen, so every handle shows wherever it sits.
+await touchPage.setViewportSize({ width: 390, height: 664 });
+await touchPage.click('#btn-back');
+await touchPage.waitForSelector('#screen-library:not([hidden])');
+await touchPage.click('#btn-scan');
+await touchPage.click('#btn-sheet-continue');
+await touchPage.waitForSelector('#screen-camera:not([hidden])');
+await touchPage.setInputFiles('#file-library', photoPath);
+await touchPage.waitForSelector('#corner-editor:not([hidden])', { timeout: 15000 });
+await touchPage.waitForTimeout(300);
+const opened = await touchPage.evaluate(() => {
+  const bar = document.querySelector('.topbar').getBoundingClientRect().bottom, photo = document.getElementById('corner-photo').getBoundingClientRect();
+  const shown = [...document.querySelectorAll('.corner')].map(el => { const b = el.getBoundingClientRect(); return b.top >= bar && b.bottom <= innerHeight && document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === el; });
+  return { shown, photo: [Math.round(photo.top), Math.round(photo.bottom)], room: [Math.round(bar), innerHeight] };
+});
+check('no card found: the review opens with all four handles on a phone screen', opened.shown.length === 4 && opened.shown.every(Boolean) && opened.photo[0] - 22 >= opened.room[0] && opened.photo[1] + 22 <= opened.room[1], JSON.stringify(opened));
+await touchPage.screenshot({ path: resolve(outDir, 'corners-opened.png') });
 await touchContext.close();
 
 // Copy card from two photos: scan the copier, scan the target, review, save.
@@ -644,26 +826,80 @@ await page.click('#btn-final-back');
 await page.waitForSelector('#screen-library:not([hidden])');
 
 // Library thumbnails are smooth 96×128 images; the final preview stays pixelated.
-await page.waitForFunction(() => [...document.querySelectorAll('#list .thumb')].every(t => t.complete && t.naturalWidth > 0), null, { timeout: 10000 });
+// Wait for the redrawn list (one row per saved card): the previous one, already loaded, can still be showing.
+const savedCards = await page.evaluate(async () => (await window.__cardDisplay.repo.all('mtg')).length);
+await page.waitForFunction(saved => { const t = [...document.querySelectorAll('#list .thumb')]; return t.length === saved && t.every(i => i.complete && i.naturalWidth > 0); }, savedCards, { timeout: 10000 });
 const thumbState = await page.evaluate(() => {
   const t = document.querySelector('#list .thumb');
   return { w: t.naturalWidth, h: t.naturalHeight, rendering: getComputedStyle(t).imageRendering, count: document.querySelectorAll('#list .row').length };
 });
 check('library thumbnails are smooth 96×128', thumbState.w === 96 && thumbState.h === 128 && thumbState.rendering !== 'pixelated', JSON.stringify(thumbState));
 
-// Rotate 90° is on by default; turning it off is remembered.
+// Upright is the default, whatever an older version saved; turning the image is remembered.
+await page.evaluate(() => { localStorage.setItem('card_display.rotate', 'true'); localStorage.removeItem('card_display.direction'); });
 await page.click('#list .row');
 await page.waitForSelector('#screen-final:not([hidden])');
 const rotateBefore = await page.evaluate(() => ({ checked: document.getElementById('f-rotate').checked, rendering: getComputedStyle(document.getElementById('final-img')).imageRendering }));
-await page.uncheck('#f-rotate');
+await page.check('#f-rotate');
 await page.click('#btn-final-back');
 await page.waitForSelector('#screen-library:not([hidden])');
 await page.click('#list .row');
 await page.waitForSelector('#screen-final:not([hidden])');
-const rotateAfter = await page.evaluate(() => ({ checked: document.getElementById('f-rotate').checked, landscape: document.getElementById('final-img').classList.contains('landscape'), stored: localStorage.getItem('card_display.rotate') }));
+const rotateAfter = await page.evaluate(() => ({ checked: document.getElementById('f-rotate').checked, landscape: document.getElementById('final-img').classList.contains('landscape'), stored: localStorage.getItem('card_display.direction') }));
 check('final preview stays pixelated', rotateBefore.rendering === 'pixelated', rotateBefore.rendering);
-check('Rotate 90° is on by default', rotateBefore.checked, JSON.stringify(rotateBefore));
-check('turning Rotate 90° off is remembered', !rotateAfter.checked && !rotateAfter.landscape && rotateAfter.stored === 'false', JSON.stringify(rotateAfter));
+check('images go out upright by default', !rotateBefore.checked, JSON.stringify(rotateBefore));
+check('turning Rotate 90° on is remembered', rotateAfter.checked && rotateAfter.landscape && rotateAfter.stored === '"sideways"', JSON.stringify(rotateAfter));
+await page.click('#btn-final-back');
+await page.waitForSelector('#screen-library:not([hidden])');
+
+// Review with a second photo, then the first export asks which way the display is set.
+const shots = await page.evaluate(async () => {
+  const out = {};
+  for (const [name, options] of Object.entries({ first: { spot: [0.7, 0.8] }, second: { spot: [0.25, 0.3], deg: -4 }, stranger: { other: true } })) {
+    const blob = await new Promise(r => window.__shoot(options).photo.toBlob(r, 'image/png'));
+    out[name] = Array.from(new Uint8Array(await blob.arrayBuffer()));
+  }
+  return out;
+});
+for (const [name, bytes] of Object.entries(shots)) await writeFile(resolve(outDir, `light-${name}.png`), Buffer.from(bytes));
+const preview = () => page.evaluate(() => document.getElementById('review-canvas').toDataURL());
+const addSecond = async name => {
+  await page.click('#btn-second');
+  await page.waitForSelector('#screen-camera:not([hidden])');
+  await page.setInputFiles('#file-library', resolve(outDir, `light-${name}.png`));
+  await page.waitForSelector('#screen-review:not([hidden])', { timeout: 15000 });
+};
+await page.evaluate(() => localStorage.removeItem('card_display.direction'));
+await page.click('#btn-scan');
+await page.click('#btn-sheet-continue');
+await page.waitForSelector('#screen-camera:not([hidden])');
+await page.setInputFiles('#file-library', resolve(outDir, 'light-first.png'));
+await page.waitForSelector('#screen-review:not([hidden])', { timeout: 15000 });
+const onePhoto = await preview();
+check('review names the glare and offers a second photo', /Glare on the bottom right/.test(await page.textContent('#review-warn')) && await page.isVisible('#btn-second'), await page.textContent('#review-warn'));
+await page.fill('#f-name', 'Glare Test');
+await page.click('#btn-second');
+await page.waitForSelector('#screen-camera:not([hidden])');
+await page.click('#btn-back');
+check('calling off the second photo keeps the review', await page.isVisible('#screen-review') && await preview() === onePhoto && await page.inputValue('#f-name') === 'Glare Test');
+await addSecond('stranger');
+await page.waitForFunction(() => /does not line up/.test(document.getElementById('toast').textContent), null, { timeout: 15000 });
+check('a second photo of another card is refused', await preview() === onePhoto);
+await addSecond('second');
+await page.waitForFunction(() => /filled in from the second/.test(document.getElementById('second-note').textContent), null, { timeout: 15000 });
+check('a second photo removes the glare and the warning', await preview() !== onePhoto && await page.isHidden('#review-warn'));
+await page.screenshot({ path: resolve(outDir, 'review-second.png'), fullPage: true });
+await page.click('#btn-second');
+check('going back to one photo restores it', await preview() === onePhoto);
+await page.click('#btn-confirm');
+await page.waitForSelector('#screen-final:not([hidden])', { timeout: 10000 });
+await page.click('#btn-download');
+check('the first export asks which way the display is set', await page.isVisible('#direction-ask'));
+await page.screenshot({ path: resolve(outDir, 'final-direction.png'), fullPage: true });
+const [uprightExport] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#btn-upright')]);
+check('upright export is sent as is and not asked again', uprightExport.suggestedFilename() === 'Glare_Test_card_display.png' && await page.isHidden('#direction-ask'), uprightExport.suggestedFilename());
+const [again] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#btn-download')]);
+check('the next export goes straight out', again.suggestedFilename() === 'Glare_Test_card_display.png');
 await page.click('#btn-final-back');
 await page.waitForSelector('#screen-library:not([hidden])');
 

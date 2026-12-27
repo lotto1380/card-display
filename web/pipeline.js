@@ -463,6 +463,156 @@
     return { ok, area, mean, landscape: across > down };
   }
 
+  // Black-bordered cards on any lighter surface, patterned or not: look for the
+  // border's outer edge itself, a long straight step from lighter outside to
+  // darker inside on all four sides. Steps are ratios, so lamp light and
+  // shadows do not matter, and the sign rules out the frame's inner edge.
+  const FRAME = {
+    step: 0.3, reach: 5, angles: 14, lines: 14, minVotes: 0.16, // edge strength (log), search range, candidates per side
+    support: 0.74, meanSupport: 0.86, tolerance: 2, size: 0.15, shape: 0.5, // how much of each side must be border; what settles close calls
+    minRatio: 1.3, maxRatio: 1.5, skew: 9, depth: 0.03, dark: 0.22, luma: 120, chroma: 55, // the border itself: this deep, this much darker than outside, nearly black
+    hue: 0.08, grain: 0.35, // just outside must look like the table at the photo's edge: its hue, and this share of its grain
+  };
+
+  // The table's hue and grain in a set of [x, y] points of the small copy.
+  function surface(d, w, h, G, points) {
+    const reds = [], blues = [], grain = [];
+    for (const [px, py] of points) {
+      const x = Math.min(w - 4, Math.max(3, Math.round(px))), y = Math.min(h - 4, Math.max(3, Math.round(py))), i = y * w + x, p = i * 4, sum = d[p] + d[p + 1] + d[p + 2] + 1;
+      reds.push(d[p] / sum); blues.push(d[p + 2] / sum);
+      grain.push(Math.max(Math.abs(G[i + 3] - G[i - 3]), Math.abs(G[i + 3 * w] - G[i - 3 * w])));
+    }
+    return { red: median(reds), blue: median(blues), grain: median(grain) };
+  }
+
+  function findFrameQuad(d, w, h) {
+    const n = w * h, G = new Float32Array(n), inky = new Uint8Array(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const l = 0.2126 * d[p] + 0.7152 * d[p + 1] + 0.0722 * d[p + 2];
+      G[i] = Math.log(l + 6);
+      inky[i] = l < FRAME.luma && Math.max(d[p], d[p + 1], d[p + 2]) - Math.min(d[p], d[p + 1], d[p + 2]) < FRAME.chroma ? 1 : 0;
+    }
+    // step[s][i]: how much darker it gets going inward across side s at pixel i.
+    const R = FRAME.reach, dirs = [[0, 1], [-1, 0], [0, -1], [1, 0]]; // inward for top, right, bottom, left
+    const step = dirs.map(([dx, dy]) => {
+      const o = new Float32Array(n), k = dy * w + dx;
+      for (let y = R; y < h - R; y++) for (let x = R; x < w - R; x++) {
+        const i = y * w + x;
+        o[i] = (G[i - 2 * k] + G[i - 3 * k] + G[i - 4 * k] + G[i - 5 * k] - G[i + k] - G[i + 2 * k] - G[i + 3 * k] - G[i + 4 * k]) / 4;
+      }
+      return o;
+    });
+    // Candidate lines per side, from votes of the strongest step pixels.
+    const candidates = dirs.map(([dx, dy], s) => {
+      const flat = dy !== 0, len = flat ? w : h, span = flat ? h : w, k = dy * w + dx, o = step[s];
+      const A = 2 * FRAME.angles + 1, B = Math.ceil((span + len * 0.5) / 2), off = len * 0.25, votes = new Float32Array(A * B);
+      const tans = Array.from({ length: A }, (_, a) => Math.tan((a - FRAME.angles) * Math.PI / 180));
+      for (let y = R; y < h - R; y += flat ? 1 : 2) for (let x = R; x < w - R; x += flat ? 2 : 1) {
+        const i = y * w + x;
+        if (o[i] < FRAME.step || o[i] < o[i - k] || o[i] < o[i + k] || o[i] < o[i - 2 * k] || o[i] < o[i + 2 * k]) continue;
+        const along = (flat ? x : y) - len / 2, across = flat ? y : x;
+        for (let a = 0; a < A; a++) { const b = Math.floor((across - along * tans[a] + off) / 2); if (b >= 0 && b < B) votes[a * B + b]++; }
+      }
+      const lines = [];
+      for (let c = 0; c < FRAME.lines; c++) {
+        let best = 0, at = -1;
+        for (let i = 0; i < votes.length; i++) if (votes[i] > best) { best = votes[i]; at = i; }
+        if (best < FRAME.minVotes * len / 2) break;
+        const a = Math.floor(at / B), b = at % B, t = tans[a], c0 = b * 2 + 1 - off; // across = c0 + along·t
+        lines.push(flat ? { t, c0, line: [-t, 1, c0 - t * len / 2] } : { t, c0, line: [1, -t, c0 - t * len / 2] });
+        for (let a2 = Math.max(0, a - 3); a2 <= Math.min(A - 1, a + 3); a2++) for (let b2 = Math.max(0, b - 3); b2 <= Math.min(B - 1, b + 3); b2++) votes[a2 * B + b2] = 0;
+      }
+      return lines;
+    });
+    const T = FRAME.tolerance;
+    // Share of a side's straight part (corners are round) that really has the step.
+    // and a band of black behind it, as deep as a printed border.
+    const sideSupport = (s, p, q, width) => {
+      const len = dist(p, q), [dx, dy] = dirs[s], deep = Math.max(4, Math.round(width * FRAME.depth));
+      let hit = 0, all = 0;
+      for (let t = 0.06; t <= 0.94; t += 3 / len) {
+        const x = Math.round(p[0] + (q[0] - p[0]) * t), y = Math.round(p[1] + (q[1] - p[1]) * t);
+        all++;
+        for (let k = -T; k <= T; k++) {
+          const X = x + dx * k, Y = y + dy * k, X1 = X + dx * deep, Y1 = Y + dy * deep;
+          if (X < R || X >= w - R || Y < R || Y >= h - R || X1 < 0 || X1 >= w || Y1 < 0 || Y1 >= h) continue;
+          const i = Y * w + X;
+          if (step[s][i] < FRAME.step) continue;
+          const outside = (G[i - 3 * (dy * w + dx)] + G[i - 5 * (dy * w + dx)]) / 2;
+          let black = 0;
+          for (let j = 2; j <= deep; j++) { const m = i + j * (dy * w + dx); if (inky[m] && G[m] < outside - FRAME.dark) black++; }
+          if (black >= 0.8 * (deep - 1)) { hit++; break; }
+        }
+      }
+      return hit / Math.max(1, all);
+    };
+    const passed = [];
+    const heading = (p, q) => Math.atan2(q[1] - p[1], q[0] - p[0]) * 180 / Math.PI;
+    for (const t of candidates[0]) for (const b of candidates[2]) {
+      if (b.c0 - t.c0 < 0.25 * h) continue;
+      for (const l of candidates[3]) for (const r of candidates[1]) {
+        if (r.c0 - l.c0 < 0.25 * w) continue;
+        const rough = (b.c0 - t.c0) / (r.c0 - l.c0), ratio0 = Math.max(rough, 1 / rough);
+        if (ratio0 < FRAME.minRatio * 0.9 || ratio0 > FRAME.maxRatio * 1.1) continue;
+        const c = [crossing(t.line, l.line), crossing(t.line, r.line), crossing(b.line, r.line), crossing(b.line, l.line)];
+        if (c.some(p => !p || p[0] < -2 || p[0] > w + 2 || p[1] < -2 || p[1] > h + 2)) continue;
+        const across = (dist(c[0], c[1]) + dist(c[3], c[2])) / 2, down = (dist(c[0], c[3]) + dist(c[1], c[2])) / 2, ratio = Math.max(across, down) / Math.min(across, down);
+        if (ratio < FRAME.minRatio || ratio > FRAME.maxRatio || across * down < DETECT.minArea * n) continue;
+        const skew = Math.max(Math.abs(heading(c[0], c[1]) - heading(c[3], c[2])), Math.abs(heading(c[0], c[3]) - heading(c[1], c[2])), Math.abs(heading(c[0], c[3]) - heading(c[0], c[1]) - 90));
+        if (skew > FRAME.skew) continue;
+        const support = [];
+        let ok = true;
+        for (let s = 0; s < 4 && ok; s++) { support[s] = sideSupport(s, c[s], c[(s + 1) % 4], Math.min(across, down)); if (support[s] < FRAME.support - 0.1) ok = false; }
+        if (!ok) continue;
+        const mean = support.reduce((a, v) => a + v, 0) / 4;
+        passed.push({ corners: c, support, mean, area: across * down, ratio, landscape: across > down });
+      }
+    }
+    if (!passed.length) return null;
+    // Best supported wins; size and a card's proportions only settle close calls.
+    for (const p of passed) p.score = p.mean + FRAME.size * Math.log(p.area / n) - FRAME.shape * Math.abs(Math.log(p.ratio / (88 / 63)));
+    const best = passed.reduce((a, p) => (p.score > a.score ? p : a));
+    // Straighten each side through its own step pixels.
+    for (let pass = 0; pass < 2; pass++) {
+      const lines = best.corners.map((p, s) => {
+        const q = best.corners[(s + 1) % 4], [dx, dy] = dirs[s], pts = [];
+        const len = dist(p, q);
+        for (let t = 0.06; t <= 0.94; t += 1.5 / len) {
+          const x = Math.round(p[0] + (q[0] - p[0]) * t), y = Math.round(p[1] + (q[1] - p[1]) * t);
+          let m = FRAME.step, hit = null;
+          for (let k = -4; k <= 4; k++) { const X = x + dx * k, Y = y + dy * k; if (X < 0 || X >= w || Y < 0 || Y >= h) continue; const v = step[s][Y * w + X]; if (v > m) { m = v; hit = [X, Y]; } }
+          if (hit) pts.push(hit);
+        }
+        const f = dominantLine(pts);
+        return f && f.line;
+      });
+      if (lines.some(l => !l)) break;
+      const c = [crossing(lines[0], lines[3]), crossing(lines[0], lines[1]), crossing(lines[2], lines[1]), crossing(lines[2], lines[3])];
+      if (c.some(p => !p) || !isConvex(c)) break;
+      best.corners = c;
+    }
+    // The surface just outside must be the table, not a light card around dark art.
+    const rim = [], beside = [];
+    for (let t = 0.02; t < 1; t += 0.02) for (const e of [0.015, 0.03]) rim.push([t * w, e * h], [t * w, (1 - e) * h], [e * w, t * h], [(1 - e) * w, t * h]);
+    const table = surface(d, w, h, G, rim);
+    const alien = best.corners.filter((p, s) => {
+      const q = best.corners[(s + 1) % 4], [dx, dy] = dirs[s];
+      beside.length = 0;
+      for (let t = 0.08; t <= 0.92; t += 0.02) for (const k of [9, 12]) {
+        const x = p[0] + (q[0] - p[0]) * t - dx * k, y = p[1] + (q[1] - p[1]) * t - dy * k;
+        if (x > 3 && x < w - 4 && y > 3 && y < h - 4) beside.push([x, y]);
+      }
+      if (beside.length < 12) return false; // the card runs up to the photo's edge here
+      const near = surface(d, w, h, G, beside);
+      return Math.abs(near.red - table.red) > FRAME.hue || Math.abs(near.blue - table.blue) > FRAME.hue || near.grain < FRAME.grain * table.grain;
+    }).length > 1; // one odd side may be a gap between boards or a shine
+    const width = Math.min(dist(best.corners[0], best.corners[1]), dist(best.corners[0], best.corners[3]));
+    best.support = best.corners.map((p, s) => sideSupport(s, p, best.corners[(s + 1) % 4], width));
+    best.mean = best.support.reduce((a, v) => a + v, 0) / 4;
+    best.ok = !alien && Math.min(...best.support) >= FRAME.support && best.mean >= FRAME.meanSupport;
+    return best;
+  }
+
   // { corners: [tl, tr, br, bl] in source pixels, landscape, sure }, or null.
   // sure is false when a card-like shape was seen but its edges did not check
   // out: use it as a starting point for the corner handles, never as a crop.
@@ -488,6 +638,13 @@
       // Prefer the largest shape that checks out: looser steps add the frame.
       if (grade.ok) { if (!best || grade.area > best.area * 1.05) best = { ...quad, ...grade }; }
       else if (!guess || grade.mean > guess.mean) guess = { ...quad, ...grade };
+    }
+    // A patterned table hides a card from the color steps above. A black border
+    // still shows there.
+    if (!best) {
+      const frame = findFrameQuad(d, w, h);
+      if (frame && frame.ok) best = frame;
+      else if (frame && !guess) guess = frame;
     }
     const found = best || guess;
     if (!found) return null;
@@ -674,24 +831,35 @@
   // Calibration (used by calibrate.html only): a test pattern for the panel and
   // the measurement of its real red and yellow from a photo of that pattern.
   // ---------------------------------------------------------------------------
-  const PATTERN = { cols: 8, rows: 6, cell: 50 }; // 400×300, landscape like the badge
-  const patternInk = (cx, cy) => (cx + 2 * cy) % 4; // PALETTE index of a solid cell
+  // Two layouts of 50-pixel cells, one per way the display can be set. first is
+  // the PALETTE index of each solid row's first cell; the rows below are the detail check.
+  const PATTERN = {
+    cell: 50,
+    sideways: { cols: 8, first: [0, 2, 0, 2, 0], detail: 1 }, // 400×300
+    upright: { cols: 6, first: [0, 2, 1, 3, 2, 0], detail: 2 }, // 300×400
+  };
 
-  function buildTestPattern() {
-    const { cols, rows, cell } = PATTERN, w = cols * cell, h = rows * cell;
+  function buildTestPattern(upright = false) {
+    const { cell } = PATTERN, { cols, first, detail } = upright ? PATTERN.upright : PATTERN.sideways;
+    const w = cols * cell, h = (first.length + detail) * cell;
     const c = makeCanvas(w, h), g = c.getContext('2d'), id = g.createImageData(w, h), d = id.data;
     for (let y = 0, p = 0; y < h; y++) {
       for (let x = 0; x < w; x++, p += 4) {
         const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
-        let ink = patternInk(cx, cy);
-        if (cy === rows - 1) { // bottom row: detail check, must look even and unbroken
-          if (cx < 2) ink = (x + y) % 2; // 1 px checkerboard
-          else if (cx < 4) ink = x % 2; // 1 px vertical lines
-          else if (cx < 6) ink = y % 2; // 1 px horizontal lines
+        let ink;
+        if (cy < first.length) ink = (first[cy] + cx) % 4;
+        else { // detail check, must look even and unbroken
+          const kind = upright && cy === first.length ? 3 : Math.floor(cx / 2);
+          if (kind === 0) ink = (x + y) % 2; // 1 px checkerboard
+          else if (kind === 1) ink = x % 2; // 1 px vertical lines
+          else if (kind === 2) ink = y % 2; // 1 px horizontal lines
           else ink = (Math.floor(x / 2) + Math.floor(y / 2)) % 2; // 2 px checkerboard
         }
         // Corner mark: a white square in the black top-left cell.
         if (x >= 6 && x < 16 && y >= 6 && y < 16) ink = 1;
+        // A red frame, 4 pixels wide because the display's rim hides the outer 2 or
+        // 3. A side missing altogether means the image was cropped.
+        if (x < 4 || y < 4 || x >= w - 4 || y >= h - 4) ink = 2;
         const q = PALETTE[ink];
         d[p] = q[0]; d[p + 1] = q[1]; d[p + 2] = q[2]; d[p + 3] = 255;
       }
@@ -702,15 +870,18 @@
 
   // corners: [marked corner, then clockwise] in photo pixels. Returns
   // { red, yellow, contrast } on the INKS scale, or throws with a plain message.
+  // The marked corner's first side tells the two layouts apart.
   function measureInks(photo, corners) {
-    const { cols, rows, cell } = PATTERN, w = cols * cell, h = rows * cell;
+    const upright = dist(corners[0], corners[1]) + dist(corners[2], corners[3]) < dist(corners[1], corners[2]) + dist(corners[3], corners[0]);
+    const { cell } = PATTERN, { cols, first, detail } = upright ? PATTERN.upright : PATTERN.sideways;
+    const w = cols * cell, h = (first.length + detail) * cell;
     const flat = warpQuad(photo, corners, w, h);
     const d = flat.getContext('2d').getImageData(0, 0, w, h).data;
     const linear = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
     const sums = [0, 1, 2, 3].map(() => [0, 0, 0]), counts = [0, 0, 0, 0];
-    for (let cy = 0; cy < rows - 1; cy++) {
+    for (let cy = 0; cy < first.length; cy++) {
       for (let cx = 0; cx < cols; cx++) {
-        const ink = patternInk(cx, cy);
+        const ink = (first[cy] + cx) % 4;
         for (let ch = 0; ch < 3; ch++) {
           const values = [];
           for (let y = cy * cell + 18; y < (cy + 1) * cell - 10; y++) {

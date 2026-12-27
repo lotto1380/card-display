@@ -31,8 +31,13 @@
   <div class="col">
     <section class="group">
       <h2>Download the test pattern</h2>
-      <button class="btn primary block" id="btn-pattern" type="button">Download the test pattern</button>
-      <p class="small muted">Send it to the display with EZ Sign in Pure Color mode. The striped row must look even. Blotches or broken lines mean the app is converting the image a second time.</p>
+      <p class="small">Open EZ Sign and look at the preview of the screen. Is it taller than wide, or wider than tall? Pick the same here.</p>
+      <div class="actions pair">
+        <button class="btn primary" id="btn-pattern-upright" type="button">Upright, 300 × 400</button>
+        <button class="btn" id="btn-pattern" type="button">Sideways, 400 × 300</button>
+      </div>
+      <p class="small muted">In EZ Sign use Pure Color, and do not zoom, crop or turn the picture. On the display, a thin red frame must show on all four sides and the fine stripes must look even. A few pixels at the edge can hide under the rim.</p>
+      <p class="small muted">Blank bands mean you picked the other direction. A side with no red at all means the picture was zoomed. Broken or blotchy stripes mean EZ Sign resized it.</p>
     </section>
 
     <section class="group">
@@ -63,13 +68,15 @@
   const $ = id => document.getElementById(id);
   const CORNERS = ['the corner of the screen area with the small white square', 'the next corner, going clockwise', 'the third corner, going clockwise', 'the last corner'];
 
-  $('btn-pattern').addEventListener('click', async () => {
-    const url = URL.createObjectURL(new Blob([await canvasToPngBytes(buildTestPattern())], { type: 'image/png' }));
+  async function downloadPattern(upright) {
+    const url = URL.createObjectURL(new Blob([await canvasToPngBytes(buildTestPattern(upright))], { type: 'image/png' }));
     const a = document.createElement('a');
-    a.href = url; a.download = 'test-pattern_400x300.png';
+    a.href = url; a.download = upright ? 'test-pattern_300x400.png' : 'test-pattern_400x300.png';
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
-  });
+  }
+  $('btn-pattern').addEventListener('click', () => downloadPattern(false));
+  $('btn-pattern-upright').addEventListener('click', () => downloadPattern(true));
 
   let photo = null, corners = []; // corners in photo pixels
 

@@ -22,7 +22,7 @@ runs on the device.
   center-crop) → resize → convert for the panel (levels, lift, sharpen, ink shares,
   then serpentine Floyd–Steinberg).
 - Copy Card (text only): rendered, then every pixel snapped to the nearest palette color.
-- Optional rotated export, 400 × 300, for a landscape display.
+- Optional rotated export, 400 × 300, for a display that EZ Sign shows wider than tall.
 
 Both apps' tests assert this contract on their outputs.
 
@@ -30,17 +30,21 @@ Both apps' tests assert this contract on their outputs.
 
 Features: game pick (MTG / SWU / Other), live camera with a 3:4 alignment frame
 (camera-app and photo-library fallbacks), auto-crop (find the card, straighten it,
-trim a black border) with draggable corner handles, glare and blur warnings, on-device OCR
+trim a black border) with draggable corner handles, uneven light evened out, an optional
+second photo that removes glare, glare, shadow and blur warnings, on-device OCR
 (Tesseract.js, English, vendored so it works offline), editable name / type /
 game text / P/T, correction memory keyed by card name, encrypted local library
 (IndexedDB + AES-GCM, non-extractable key), search and recents, two-photo text-only
-Copy Card, Send-to-app (Web Share) and Download export, rotate for landscape
-(on by default, choice remembered), smooth library thumbnails, installable PWA with
+Copy Card, Send-to-app (Web Share) and Download export, upright by default with an
+optional 90° turn (asked once, choice remembered), smooth library thumbnails, installable PWA with
 offline support.
 
 ### Photo pipeline
 
-`preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**:
+`preparePhoto` in `pipeline.js` runs **detect → trim → fit → convert**. Between detecting
+and trimming, `light.js` evens out the light: it reads how the light falls from the surface
+around the card (plain white paper works best), so the art itself is never touched by
+mistake, and fills glare in from a second photo when the user adds one:
 
 1. `findCardQuad` works on a ~480 px copy, lightly blurred. It fits the background as a
    flat color plane to the outer 5% of the photo, so uneven light does not read as a
@@ -51,7 +55,9 @@ offline support.
    1.22 and 1.62 and little skew, the shape's edge really runs along all four lines,
    and no text or box stands out just outside it (that would mean it is only part of a
    card). The largest sure result wins. Anything else is not cropped, only offered as
-   a starting point for the corner handles. `detectCard` then warps a sure result to a
+   a starting point for the corner handles. On a patterned table such as wood, where the
+   color distances see no card, it looks for a black border instead: four long steps from a
+   lighter surface to black, whatever the lamp light does. `detectCard` then warps a sure result to a
    straight 900 × 1200 card, or 1200 × 900 for a landscape card (SWU leaders and bases).
 2. `trimBorder` removes a solid dark frame (rows/columns ≥ 92% with luminance < 64),
    at most 7% per side, nothing if under 1.5% (borderless cards), and gives back a
@@ -66,9 +72,9 @@ offline support.
    inks, every second row right to left. The Flutter app runs the same conversion;
    a shared fixture hash in both test suites keeps them equal.
 
-If no card is found with clean edges, the photo is center-cropped. The review screen has
-a **Crop: Auto / Full frame / Corners** control; Auto is the default when a card was
-found. **Corners** shows the photo with four handles to drag onto the card's corners (or
+The review screen has a **Crop: Auto / Full frame / Corners** control; Auto is the default
+when a card was found. When none was, it opens on Corners and waits for the user to mark
+the card or to pick Full frame. **Corners** shows the photo with four handles to drag onto the card's corners (or
 nudge with the arrow keys; Shift moves further), with a magnifier while dragging. The
 card is straightened from exactly those corners, without the border trim, and its text
 is read again; fields you typed in are kept. The editor's copy of the photo stays in
@@ -100,7 +106,7 @@ These are optional record fields, so the IndexedDB version is unchanged.
 ### Calibrate the display
 
 `calibrate.html` is a standalone page, not linked from the app. It downloads a
-400 × 300 test pattern, and measures the display's real red and yellow from a photo
+test pattern, upright (300 × 400) or sideways (400 × 300), and measures the display's real red and yellow from a photo
 of that pattern: tap the four corners of the screen area, starting at the small white
 square and going clockwise. The result is an `INKS` line for `pipeline.js` (use the
 same numbers for the Dart defaults, and update the fixture hash in both test suites).
