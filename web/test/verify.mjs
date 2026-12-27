@@ -305,6 +305,15 @@ check('dark art is lifted off solid black (20–80% black)', conv.art > 0.2 && c
 check('test pattern is 400×300', conv.pattern.join() === '400,300');
 check('calibration recovers red and yellow (±0.02)', [0.602, -0.003, -0.016].every((v, i) => Math.abs(conv.inks.red[i] - v) < 0.02) && [1.2, 0.654, 0.025].every((v, i) => Math.abs(conv.inks.yellow[i] - v) < 0.02), JSON.stringify(conv.inks));
 
+// Calibration page: loads on its own and offers the pattern download.
+const calErrors = [];
+const calPage = await browser.newPage({ viewport: { width: 400, height: 800 } });
+calPage.on('pageerror', e => calErrors.push(e.message));
+await calPage.goto(base + 'calibrate.html');
+const [patternDownload] = await Promise.all([calPage.waitForEvent('download', { timeout: 10000 }), calPage.click('#btn-pattern')]);
+check('calibrate.html loads cleanly and offers the pattern download', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png', [patternDownload.suggestedFilename(), ...calErrors].join(' | '));
+await calPage.close();
+
 // Live OCR with the vendored Tesseract files on a rendered card-like image.
 const ocrResult = await page.evaluate(async () => {
   const cd = window.__cardDisplay;
