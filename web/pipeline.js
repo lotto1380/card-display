@@ -1,5 +1,6 @@
-/* Card Display — image pipeline: the output contract (palette, dithering),
-   card detection, border trim, 3:4 fit, OCR image prep, and the text-only card.
+/* Card Display — image pipeline: the output contract (palette, panel conversion),
+   card detection, border trim, 3:4 fit, OCR image prep, the text-only card,
+   and panel calibration.
    Port of the Flutter ImageProcessor plus the web-only auto-crop. Loads first. */
 (() => {
   'use strict';
@@ -21,31 +22,134 @@
     return best;
   }
 
-  // Floyd–Steinberg error diffusion to the four-color palette. Same weights, scan
-  // order, and clamp-before-quantize as the Flutter ImageProcessor.
-  function ditherFourColors(imageData) {
-    const { width, height, data } = imageData;
-    const er = new Float32Array(width * height);
-    const eg = new Float32Array(width * height);
-    const eb = new Float32Array(width * height);
-    const spread = (x, y, dr, dg, db, f) => {
-      if (x < 0 || y < 0 || x >= width || y >= height) return;
-      const i = y * width + x;
-      er[i] += dr * f; eg[i] += dg * f; eb[i] += db * f;
-    };
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const i = y * width + x, p = i * 4;
-        const r = Math.min(255, Math.max(0, data[p] + er[i]));
-        const g = Math.min(255, Math.max(0, data[p + 1] + eg[i]));
-        const b = Math.min(255, Math.max(0, data[p + 2] + eb[i]));
-        const c = nearestColor(r, g, b);
-        data[p] = c[0]; data[p + 1] = c[1]; data[p + 2] = c[2]; data[p + 3] = 255;
-        const dr = r - c[0], dg = g - c[1], db = b - c[2];
-        spread(x + 1, y, dr, dg, db, 7 / 16);
-        spread(x - 1, y + 1, dr, dg, db, 3 / 16);
-        spread(x, y + 1, dr, dg, db, 5 / 16);
-        spread(x + 1, y + 1, dr, dg, db, 1 / 16);
+  // ---------------------------------------------------------------------------
+  // Photo conversion for the panel. Must stay equivalent to convertForPanel in
+  // mobile/lib/src/services/image_processor.dart: same constants, same order of
+  // operations, doubles throughout. The shared fixture hash in both test suites
+  // pins the result.
+  // ---------------------------------------------------------------------------
+  const TUNE = {
+    blackCut: 0.08, whiteCut: 0.92, // near-black and near-white become solid ink
+    midtone: 0.40, minGamma: 0.70, // lift dark art until its median reaches 0.40, never past gamma 0.70
+    sharpen: 1.6, local: 0.35, // fine sharpening (radius 1) and local contrast (radius 10)
+    chromaFloor: 8, paperFloor: 32, // ignore faint color casts, more so on light paper
+    saturation: 1.25, // strengthen real color
+  };
+  // Red and yellow as the panel shows them, on a scale where the panel's own
+  // black is 0 and its own white is 1. Pure values until measured with calibrate.html.
+  const INKS = { red: [1, 0, 0], yellow: [1, 1, 0] };
+
+  // Two box passes, edges clamped.
+  function boxBlur2(src, w, h, r) {
+    const n = 2 * r + 1;
+    let s = src;
+    for (let pass = 0; pass < 2; pass++) {
+      const t = new Float64Array(w * h), o = new Float64Array(w * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let a = 0;
+          for (let k = -r; k <= r; k++) a += s[y * w + Math.min(w - 1, Math.max(0, x + k))];
+          t[y * w + x] = a / n;
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let a = 0;
+          for (let k = -r; k <= r; k++) a += t[Math.min(h - 1, Math.max(0, y + k)) * w + x];
+          o[y * w + x] = a / n;
+        }
+      }
+      s = o;
+    }
+    return s;
+  }
+
+  // RGBA bytes in, exact palette RGBA out, in place.
+  function convertForPanel(imageData, inks = INKS) {
+    const { width: w, height: h, data: d } = imageData, n = w * h;
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const luma = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+    // 1. Levels: stretch the photo's own black and white points to full range.
+    const y0 = new Uint8Array(n), hist = new Uint32Array(256);
+    for (let i = 0, p = 0; i < n; i++, p += 4) { y0[i] = Math.round(luma(d[p], d[p + 1], d[p + 2])); hist[y0[i]]++; }
+    const percentile = f => { let c = 0; for (let v = 0; v < 256; v++) { c += hist[v]; if (c >= f * n) return v; } return 255; };
+    const lo = Math.min(48, percentile(0.01)), hi = Math.max(170, percentile(0.985));
+    const level = new Float64Array(256);
+    for (let v = 0; v < 256; v++) level[v] = clamp(((v - lo) / (hi - lo) - TUNE.blackCut) / (TUNE.whiteCut - TUNE.blackCut), 0, 1);
+
+    // 2. Lift: brighten dark art, judged by the median of pixels that are
+    // neither solid black nor solid white.
+    let total = 0, seen = 0, median = 0.5;
+    for (let v = 0; v < 256; v++) if (level[v] > 0.04 && level[v] < 0.98) total += hist[v];
+    for (let v = 0; v < 256 && total; v++) {
+      if (!(level[v] > 0.04 && level[v] < 0.98)) continue;
+      seen += hist[v];
+      if (seen * 2 >= total) { median = level[v]; break; }
+    }
+    const gamma = clamp(Math.log(TUNE.midtone) / Math.log(median), TUNE.minGamma, 1);
+    const curve = new Float64Array(256);
+    for (let v = 0; v < 256; v++) curve[v] = Math.round(Math.pow(level[v], gamma) * 65280) / 256;
+
+    // 3. Sharpen lightness at the panel's own pixel size.
+    const tone = new Float64Array(n);
+    for (let i = 0; i < n; i++) tone[i] = curve[y0[i]];
+    const fine = boxBlur2(tone, w, h, 1), wide = boxBlur2(tone, w, h, 10);
+
+    // 4. Split every pixel into ink shares (white, red, yellow; the rest is
+    // black), so the dither never chases a color the panel cannot make.
+    const R = inks.red, Y = inks.yellow;
+    const lumR = luma(R[0], R[1], R[2]), lumY = luma(Y[0], Y[1], Y[2]);
+    // Solve t = white·(1,1,1) + red·R + yellow·Y (inverse of the 3×3 ink matrix).
+    const det = (R[1] * Y[2] - R[2] * Y[1]) - (R[0] * Y[2] - R[2] * Y[0]) + (R[0] * Y[1] - R[1] * Y[0]);
+    const er = new Float64Array(n), eg = new Float64Array(n), eb = new Float64Array(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const s = clamp(tone[i] + TUNE.sharpen * (tone[i] - fine[i]) + TUNE.local * (tone[i] - wide[i]), 0, 255);
+      const y = luma(d[p], d[p + 1], d[p + 2]);
+      const cr = d[p] - y, cg = d[p + 1] - y, cb = d[p + 2] - y;
+      const m = Math.max(Math.abs(cr), Math.abs(cg), Math.abs(cb));
+      const floor = TUNE.chromaFloor + (TUNE.paperFloor - TUNE.chromaFloor) * clamp((s - 200) / 55, 0, 1);
+      const k = m <= floor ? 0 : ((m - floor) / m) * TUNE.saturation * clamp((s + 20) / (y + 20), 0.6, 2);
+      const r = clamp(s + cr * k, 0, 255) / 255, g = clamp(s + cg * k, 0, 255) / 255, b = clamp(s + cb * k, 0, 255) / 255;
+      let ww = (r * (R[1] * Y[2] - R[2] * Y[1]) - g * (R[0] * Y[2] - R[2] * Y[0]) + b * (R[0] * Y[1] - R[1] * Y[0])) / det;
+      let wr = ((g * Y[2] - b * Y[1]) - (r * Y[2] - b * Y[0]) + (r * Y[1] - g * Y[0])) / det;
+      let wy = ((R[1] * b - R[2] * g) - (R[0] * b - R[2] * r) + (R[0] * g - R[1] * r)) / det;
+      ww = Math.max(0, ww); wr = Math.max(0, wr); wy = Math.max(0, wy);
+      // Dropping an impossible ink changes lightness; put it back.
+      const want = luma(r, g, b), got = ww + wr * lumR + wy * lumY;
+      if (got > 1e-9) { const f = want / got; ww *= f; wr *= f; wy *= f; }
+      const sum = ww + wr + wy;
+      if (sum > 1) { // brighter than these inks can be: mix in white
+        ww /= sum; wr /= sum; wy /= sum;
+        const have = ww + wr * lumR + wy * lumY, q = clamp((want - have) / Math.max(1e-9, 1 - have), 0, 1);
+        ww += (1 - ww) * q; wr *= 1 - q; wy *= 1 - q;
+      }
+      er[i] = ww + wr * R[0] + wy * Y[0];
+      eg[i] = ww + wr * R[1] + wy * Y[1];
+      eb[i] = ww + wr * R[2] + wy * Y[2];
+    }
+
+    // 5. Floyd–Steinberg against the inks, every second row right to left.
+    const ink = [[0, 0, 0], [1, 1, 1], R, Y]; // same order as PALETTE
+    for (let y = 0; y < h; y++) {
+      const dir = y % 2 ? -1 : 1;
+      for (let step = 0; step < w; step++) {
+        const x = dir === 1 ? step : w - 1 - step, i = y * w + x;
+        let best = 0, bestDistance = Infinity;
+        for (let j = 0; j < 4; j++) {
+          const dr = er[i] - ink[j][0], dg = eg[i] - ink[j][1], db = eb[i] - ink[j][2];
+          const distance = 0.30 * dr * dr + 0.59 * dg * dg + 0.11 * db * db;
+          if (distance < bestDistance) { bestDistance = distance; best = j; }
+        }
+        const dr = er[i] - ink[best][0], dg = eg[i] - ink[best][1], db = eb[i] - ink[best][2];
+        const spread = (sx, sy, f) => {
+          if (sx < 0 || sx >= w || sy >= h) return;
+          const k = sy * w + sx;
+          er[k] += dr * f; eg[k] += dg * f; eb[k] += db * f;
+        };
+        spread(x + dir, y, 7 / 16); spread(x - dir, y + 1, 3 / 16); spread(x, y + 1, 5 / 16); spread(x + dir, y + 1, 1 / 16);
+        const c = PALETTE[best], p = i * 4;
+        d[p] = c[0]; d[p + 1] = c[1]; d[p + 2] = c[2]; d[p + 3] = 255;
       }
     }
     return imageData;
@@ -385,7 +489,7 @@
   function ditherRegion(img, r) {
     const c = drawScaled(img, r.x, r.y, r.w, r.h, W, H);
     const g = c.getContext('2d');
-    g.putImageData(ditherFourColors(g.getImageData(0, 0, W, H)), 0, 0);
+    g.putImageData(convertForPanel(g.getImageData(0, 0, W, H)), 0, 0);
     return c;
   }
 
@@ -406,6 +510,65 @@
       }
     }
     return ditherRegion(img, cropRect(img));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Calibration (used by calibrate.html only): a test pattern for the panel and
+  // the measurement of its real red and yellow from a photo of that pattern.
+  // ---------------------------------------------------------------------------
+  const PATTERN = { cols: 8, rows: 6, cell: 50 }; // 400×300, landscape like the badge
+  const patternInk = (cx, cy) => (cx + 2 * cy) % 4; // PALETTE index of a solid cell
+
+  function buildTestPattern() {
+    const { cols, rows, cell } = PATTERN, w = cols * cell, h = rows * cell;
+    const c = makeCanvas(w, h), g = c.getContext('2d'), id = g.createImageData(w, h), d = id.data;
+    for (let y = 0, p = 0; y < h; y++) {
+      for (let x = 0; x < w; x++, p += 4) {
+        const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+        let ink = patternInk(cx, cy);
+        if (cy === rows - 1) { // bottom row: detail check, must look even and unbroken
+          if (cx < 2) ink = (x + y) % 2; // 1 px checkerboard
+          else if (cx < 4) ink = x % 2; // 1 px vertical lines
+          else if (cx < 6) ink = y % 2; // 1 px horizontal lines
+          else ink = (Math.floor(x / 2) + Math.floor(y / 2)) % 2; // 2 px checkerboard
+        }
+        // Corner mark: a white square in the black top-left cell.
+        if (x >= 6 && x < 16 && y >= 6 && y < 16) ink = 1;
+        const q = PALETTE[ink];
+        d[p] = q[0]; d[p + 1] = q[1]; d[p + 2] = q[2]; d[p + 3] = 255;
+      }
+    }
+    g.putImageData(id, 0, 0);
+    return c;
+  }
+
+  // corners: [marked corner, then clockwise] in photo pixels. Returns
+  // { red, yellow, contrast } on the INKS scale, or throws with a plain message.
+  function measureInks(photo, corners) {
+    const { cols, rows, cell } = PATTERN, w = cols * cell, h = rows * cell;
+    const flat = warpQuad(photo, corners, w, h);
+    const d = flat.getContext('2d').getImageData(0, 0, w, h).data;
+    const linear = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    const sums = [0, 1, 2, 3].map(() => [0, 0, 0]), counts = [0, 0, 0, 0];
+    for (let cy = 0; cy < rows - 1; cy++) {
+      for (let cx = 0; cx < cols; cx++) {
+        const ink = patternInk(cx, cy);
+        for (let ch = 0; ch < 3; ch++) {
+          const values = [];
+          for (let y = cy * cell + 18; y < (cy + 1) * cell - 10; y++) {
+            for (let x = cx * cell + 18; x < (cx + 1) * cell - 10; x++) values.push(d[(y * w + x) * 4 + ch]);
+          }
+          sums[ink][ch] += linear(median(values));
+        }
+        counts[ink]++;
+      }
+    }
+    const [black, white, red, yellow] = sums.map((s, i) => s.map(v => v / counts[i]));
+    if (white.some((v, ch) => v - black[ch] < 0.05)) throw new Error('Black and white look too alike. Retake the photo in brighter, even light and tap the corners again.');
+    const scale = ink => ink.map((v, ch) => Math.round(Math.min(1.2, Math.max(-0.1, (v - black[ch]) / (white[ch] - black[ch]))) * 1000) / 1000);
+    const inks = { red: scale(red), yellow: scale(yellow), contrast: Math.round(white[1] / Math.max(0.001, black[1]) * 10) / 10 };
+    if (inks.red[0] - inks.red[1] < 0.1 || inks.yellow[1] - inks.yellow[2] < 0.1) throw new Error('Red or yellow did not read as a color. Start from the corner with the white mark and go clockwise.');
+    return inks;
   }
 
   // Grayscale, contrast-stretched crop at OCR-friendly resolution.
@@ -559,5 +722,5 @@
     } finally { URL.revokeObjectURL(url); }
   }
 
-  window.CDPipeline = { W, H, PALETTE, ditherFourColors, snapToPalette, makeCanvas, drawScaled, inspectImage, detectCard, findCardQuad, trimBorder, fitToCard, preparePhoto, prepareForOcr, prepareCorner, buildTextCard, rotateCanvas, canvasToPngBytes, bytesToCanvas };
+  window.CDPipeline = { W, H, PALETTE, INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, makeCanvas, drawScaled, inspectImage, detectCard, findCardQuad, trimBorder, fitToCard, preparePhoto, prepareForOcr, prepareCorner, buildTextCard, rotateCanvas, canvasToPngBytes, bytesToCanvas };
 })();

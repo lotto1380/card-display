@@ -6,7 +6,7 @@
 
   const APP_VERSION = '0.4.1';
 
-  const { PALETTE, buildTextCard, bytesToCanvas, canvasToPngBytes, detectCard, ditherFourColors, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, trimBorder } = window.CDPipeline;
+  const { INKS, PALETTE, buildTestPattern, buildTextCard, bytesToCanvas, canvasToPngBytes, convertForPanel, detectCard, drawScaled, findCardQuad, fitToCard, inspectImage, makeCanvas, measureInks, prepareCorner, prepareForOcr, preparePhoto, rotateCanvas, snapToPalette, trimBorder } = window.CDPipeline;
   const { copyPatterns, exceptClause, mergeCopy, mergeDraft, ocr, parseOcrText } = window.CDOcr;
   const { initStorage, repo, store } = window.CDStorage;
 
@@ -616,5 +616,5 @@
   }
 
   // Exposed for the verification script only.
-  window.__cardDisplay = { ditherFourColors, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
+  window.__cardDisplay = { INKS, convertForPanel, buildTestPattern, measureInks, snapToPalette, buildTextCard, preparePhoto, prepareForOcr, prepareCorner, detectCard, findCardQuad, trimBorder, fitToCard, mergeCopy, mergeDraft, copyPatterns, exceptClause, inspectImage, parseOcrText, ocr, repo, store, transfer, prefs, thumbnailUrl, PALETTE, APP_VERSION };
 })();

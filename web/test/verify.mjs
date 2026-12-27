@@ -260,6 +260,51 @@ check('landscape card turned counterclockwise (top-left marker ends bottom-left)
 check('no card: detectCard returns null', !crop.empty.found);
 check('no card: fallback output is 300×400 palette-only', crop.empty.ok);
 
+// Panel conversion: shared fixture (same input and hash in the mobile test),
+// clean text background, dark art lift, and the calibration round trip.
+const conv = await page.evaluate(() => {
+  const cd = window.__cardDisplay;
+  const w = 120, h = 160, d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0, p = 0; y < h; y++) for (let x = 0; x < w; x++, p += 4) {
+    let r = Math.floor(x * 255 / (w - 1)) >> 1, g = Math.floor(y * 255 / (h - 1)) >> 1, b = ((x ^ y) * 5) % 256 >> 1;
+    if (y >= 100 && y < 140 && x >= 10 && x < 110) { const s = (x * 3 + y * 5) % 11 < 3; r = s ? 30 : 236; g = s ? 26 : 228; b = s ? 24 : 210; }
+    d[p] = r; d[p + 1] = g; d[p + 2] = b; d[p + 3] = 255;
+  }
+  cd.convertForPanel({ width: w, height: h, data: d });
+  let hash = 2166136261;
+  for (let p = 0; p < d.length; p += 4) hash = Math.imul(hash ^ (d[p] === 0 ? 0 : d[p + 1] === 0 ? 2 : d[p + 2] === 0 ? 3 : 1), 16777619) >>> 0;
+
+  const c = document.createElement('canvas'); c.width = 900; c.height = 1200;
+  const g = c.getContext('2d');
+  g.fillStyle = '#0c0c0c'; g.fillRect(0, 0, 900, 1200);
+  g.fillStyle = '#3a3a3a'; g.fillRect(60, 120, 780, 540); // dark art
+  g.fillStyle = '#f2eee2'; g.fillRect(60, 720, 780, 420); // rules box
+  g.fillStyle = '#111'; g.font = '40px Arial'; g.fillText('Synthetic rules text.', 90, 790);
+  const o = cd.preparePhoto(c, { crop: 'full' }).getContext('2d').getImageData(0, 0, 300, 400).data;
+  const share = (x0, y0, x1, y1, test) => {
+    let k = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const p = (y * 300 + x) * 4; if (test(o[p], o[p + 1], o[p + 2])) k++; }
+    return k / ((x1 - x0) * (y1 - y0));
+  };
+  const white = (r, g, b) => r === 255 && g === 255 && b === 255, black = r => r === 0;
+
+  const pattern = cd.buildTestPattern();
+  const photo = document.createElement('canvas'); photo.width = 1000; photo.height = 800;
+  const pg = photo.getContext('2d'); pg.fillStyle = '#ddd'; pg.fillRect(0, 0, 1000, 800);
+  const pd = pattern.getContext('2d').getImageData(0, 0, 400, 300);
+  const panel = { '0,0,0': [52, 46, 43], '255,255,255': [172, 167, 155], '255,0,0': [140, 45, 38], '255,255,0': [186, 140, 50] };
+  for (let p = 0; p < pd.data.length; p += 4) { const q = panel[`${pd.data[p]},${pd.data[p + 1]},${pd.data[p + 2]}`]; pd.data[p] = q[0]; pd.data[p + 1] = q[1]; pd.data[p + 2] = q[2]; }
+  const shown = document.createElement('canvas'); shown.width = 400; shown.height = 300; shown.getContext('2d').putImageData(pd, 0, 0);
+  pg.drawImage(shown, 100, 100, 800, 600);
+  const inks = cd.measureInks(photo, [[100, 100], [900, 100], [900, 700], [100, 700]]);
+  return { hash, paper: share(30, 300, 270, 370, white), art: share(30, 60, 270, 200, black), pattern: [pattern.width, pattern.height], inks };
+});
+check('panel conversion matches the shared fixture', conv.hash === 2290165458, String(conv.hash));
+check('blank rules box is solid white (≥ 99%)', conv.paper >= 0.99, conv.paper.toFixed(3));
+check('dark art is lifted off solid black (20–80% black)', conv.art > 0.2 && conv.art < 0.8, conv.art.toFixed(3));
+check('test pattern is 400×300', conv.pattern.join() === '400,300');
+check('calibration recovers red and yellow (±0.02)', [0.602, -0.003, -0.016].every((v, i) => Math.abs(conv.inks.red[i] - v) < 0.02) && [1.2, 0.654, 0.025].every((v, i) => Math.abs(conv.inks.yellow[i] - v) < 0.02), JSON.stringify(conv.inks));
+
 // Live OCR with the vendored Tesseract files on a rendered card-like image.
 const ocrResult = await page.evaluate(async () => {
   const cd = window.__cardDisplay;
