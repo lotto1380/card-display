@@ -123,6 +123,7 @@
   }
 
   async function openLibrary(game) {
+    if (state.review) endReview(); // left through Settings
     state.game = game;
     state.copy = null;
     $('search').value = '';
@@ -211,7 +212,11 @@
   };
 
   async function openCamera() {
-    show('camera', state.copy && state.copy.scanning ? COPY_STEPS[state.copy.step].title : 'Scan card');
+    const second = !!state.review;
+    show('camera', second ? 'Second photo' : state.copy && state.copy.scanning ? COPY_STEPS[state.copy.step].title : 'Scan card');
+    $('camera-hint').textContent = second
+      ? 'Leave the card where it is. Move the phone a little to one side, so the glare lands somewhere else on the card.'
+      : 'Lay the card on plain white paper with a little of the paper showing on every side. Hold the phone straight above it, out of the lamp light.';
     const msg = $('camera-msg');
     msg.hidden = true;
     $('btn-capture').disabled = false;
@@ -254,23 +259,87 @@
 
   async function processSource(source) {
     if (state.copy && state.copy.scanning) { copyScanned(source); return; }
+    if (state.review) { await addSecondPhoto(source); return; }
     toast('Processing photo…', 8000);
     try {
       const quality = inspectImage(source);
       const found = findCardQuad(source);
-      const card = detectCard(source, found);
+      const straight = detectCard(source, found);
       // Both crops are made now; the corner editor keeps its own copy of the
       // photo in memory until this review ends. Nothing is stored.
-      const outputs = { full: preparePhoto(source, { crop: 'full' }), auto: card ? preparePhoto(source, { card }) : null, manual: null };
+      state.review = {
+        outputs: { full: preparePhoto(source, { crop: 'full' }), auto: null, manual: null }, crop: straight ? 'auto' : 'full',
+        warnings: quality.warnings, edit: cornerSetup(source, found), autoText: {},
+        cards: {}, light: 'even', second: null, // cards: per crop, the straightened card and how the light fell on it
+      };
+      let card = null;
+      if (straight) {
+        // Judge the card alone: white paper around it is neither glare nor blur.
+        state.review.warnings = isBlurry(straight) ? ['The image may be blurry. Hold the phone steady and retake it.'] : [];
+        state.review.cards.auto = { straight, light: readLight(source, found.corners) };
+        card = finishCard('auto');
+      }
       // OCR reads the straightened card when there is one.
-      const ocrCanvas = prepareForOcr(card || source);
-      const ocrCorner = card && card.height > card.width ? prepareCorner(card) : null; // P/T sits bottom-right on portrait cards
-      state.review = { outputs, crop: card ? 'auto' : 'full', warnings: quality.warnings, ocrCanvas, ocrCorner, edit: cornerSetup(source, found), autoText: {} };
+      state.review.ocrCanvas = prepareForOcr(card || source);
+      state.review.ocrCorner = card && card.height > card.width ? prepareCorner(card) : null; // P/T sits bottom-right on portrait cards
       $('toast').hidden = true;
       openReview();
     } catch (e) {
+      endReview();
       toast('That photo could not be processed.');
     }
+  }
+
+  // Straightened card → even light → second photo → output, for one crop. Runs
+  // again when the light switch, the corners or the second photo change.
+  function finishCard(kind) {
+    const { cards, light, second, outputs, edit } = state.review, entry = cards[kind];
+    const evened = light === 'even' ? evenLight(entry.straight, entry.light) : entry.straight;
+    let card = evened;
+    entry.filled = null;
+    if (second) {
+      const other = light === 'even' ? evenLight(second.straight, second.light) : second.straight;
+      const merged = mergeCards(evened, other, light === 'even' && !!entry.light && !!second.light);
+      if (merged) { card = merged.card; entry.filled = merged.filled; }
+    }
+    entry.changed = light === 'shot' ? evenLight(entry.straight, entry.light) !== entry.straight : evened !== entry.straight;
+    entry.warnings = checkLight(card, entry.light, evened !== entry.straight, entry.filled !== null);
+    outputs[kind] = preparePhoto(edit.photo, { card, trim: kind === 'auto' });
+    return card;
+  }
+
+  // Both crops again, then the text of the one on screen.
+  function refinish() {
+    const { cards, crop } = state.review;
+    let shown = null;
+    for (const kind of Object.keys(cards)) { const card = finishCard(kind); if (kind === crop) shown = card; }
+    drawReview();
+    if (shown) readReviewText(prepareForOcr(shown), shown.height > shown.width ? prepareCorner(shown) : null);
+  }
+
+  // A second photo of the card under review, taken from a slightly different
+  // angle. Kept only when it shows the same card.
+  async function addSecondPhoto(source) {
+    const review = state.review;
+    show('review', 'Review');
+    toast('Combining the two photos…', 8000);
+    await new Promise(r => setTimeout(r, 30)); // let the message appear first
+    if (state.review !== review) return;
+    let problem = '';
+    try {
+      const found = findCardQuad(source);
+      const straight = found && straightenCard(source, found.corners);
+      if (!straight) problem = 'No card edges found in the second photo. Put the card on plain white paper and try again.';
+      else {
+        review.second = { straight, light: readLight(source, found.corners) };
+        refinish();
+        if (review.cards[review.crop].filled === null) problem = 'The second photo does not line up with the first. Take it from almost the same spot and try again.';
+      }
+    } catch (e) { problem = 'That photo could not be processed.'; }
+    $('toast').hidden = true;
+    if (!problem) return;
+    if (review.second) { review.second = null; refinish(); }
+    toast(problem, 6000);
   }
 
   function reviewCanvas() { return state.review.outputs[state.review.crop]; }
@@ -284,6 +353,19 @@
       : outputs.auto ? 'This is the full frame.'
       : 'No clear card edge found, so this is the full frame. Tap Corners to mark the card yourself.';
     $('corner-editor').hidden = crop !== 'manual';
+    const { cards, light, second } = state.review, entry = cards[crop];
+    $('light-row').hidden = !(entry && entry.changed);
+    for (const b of document.querySelectorAll('[data-light]')) b.setAttribute('aria-pressed', String(b.dataset.light === light));
+    $('btn-second').hidden = !entry;
+    $('btn-second').textContent = second ? 'Go back to one photo' : 'Remove glare with a second photo';
+    const note = $('second-note');
+    note.hidden = !(entry && second);
+    if (entry && second) {
+      note.textContent = entry.filled === null ? 'The second photo does not line up with this crop, so it is not used.'
+        : entry.filled < 0.005 ? 'Two photos combined. The first one had no glare to fill in.'
+        : 'Two photos combined. Glare in the first is filled in from the second.';
+    }
+    drawWarnings();
     if (reviewCanvas()) $('review-canvas').getContext('2d').drawImage(reviewCanvas(), 0, 0);
   }
   for (const b of document.querySelectorAll('[data-crop]')) {
@@ -296,8 +378,10 @@
     });
   }
 
-  function openReview() {
-    const { warnings } = state.review;
+  // The photo's own warnings, then those for the crop on screen.
+  function drawWarnings() {
+    const { cards, crop } = state.review, entry = cards[crop];
+    const warnings = [...state.review.warnings, ...(entry ? entry.warnings : [])];
     const warn = $('review-warn');
     if (warnings.length) {
       warn.replaceChildren();
@@ -306,6 +390,22 @@
       for (const w of warnings) { const p = document.createElement('p'); p.textContent = w; warn.append(p); }
       warn.hidden = false;
     } else warn.hidden = true;
+  }
+  for (const b of document.querySelectorAll('[data-light]')) {
+    b.addEventListener('click', () => {
+      if (!state.review || state.review.light === b.dataset.light) return;
+      state.review.light = b.dataset.light;
+      refinish();
+    });
+  }
+  $('btn-second').addEventListener('click', () => {
+    if (!state.review) return;
+    if (state.review.second) { state.review.second = null; refinish(); return; }
+    state.ocrJob++;
+    openCamera();
+  });
+
+  function openReview() {
     drawReview();
     $('f-name').value = ''; $('f-type').value = ''; $('f-rules').value = ''; $('f-pt').value = '';
     show('review', 'Review');
@@ -322,9 +422,11 @@
     const review = state.review;
     runOcr(ocrCanvas, ocrCorner, '', async parsed => {
       if (state.review !== review) return;
-      for (const id of Object.values(REVIEW_FIELDS)) if (review.autoText[id] !== undefined && $(id).value === review.autoText[id]) $(id).value = '';
+      const ids = Object.values(REVIEW_FIELDS);
+      for (const id of ids) if (review.autoText[id] !== undefined && $(id).value === review.autoText[id]) $(id).value = '';
+      const open = ids.filter(id => !$(id).value.trim()); // the rest holds what the user typed
       await fillFields(parsed, REVIEW_FIELDS);
-      for (const id of Object.values(REVIEW_FIELDS)) review.autoText[id] = $(id).value;
+      for (const id of ids) if (open.includes(id)) review.autoText[id] = $(id).value; else delete review.autoText[id];
     });
   }
 
@@ -388,13 +490,14 @@
     const card = straightenCard(review.edit.photo, review.edit.corners);
     $('corner-note').textContent = card ? 'Drag each handle onto a corner of the card.' : 'Those corners cross or are too close together. Drag them apart.';
     $('btn-confirm').disabled = !card;
-    if (!card) { review.outputs.manual = null; return; }
-    review.outputs.manual = preparePhoto(review.edit.photo, { card, trim: false });
+    if (!card) { review.outputs.manual = null; delete review.cards.manual; return; }
+    review.cards.manual = { straight: card, light: readLight(review.edit.photo, review.edit.corners) };
+    const finished = finishCard('manual');
     drawReview();
     clearTimeout(cornerTimer);
     cornerTimer = setTimeout(() => {
       if (state.review !== review || review.crop !== 'manual') return;
-      readReviewText(prepareForOcr(card), card.height > card.width ? prepareCorner(card) : null);
+      readReviewText(prepareForOcr(finished), finished.height > finished.width ? prepareCorner(finished) : null);
     }, 900);
   }
 
@@ -736,7 +839,8 @@
     switch (state.screen) {
       case 'library': show('home'); break;
       case 'camera':
-        if (state.copy && state.copy.scanning) { state.copy.scanning = false; openCopyStep(state.copy.step); }
+        if (state.review) { show('review', 'Review'); drawReview(); } // the second photo was called off
+        else if (state.copy && state.copy.scanning) { state.copy.scanning = false; openCopyStep(state.copy.step); }
         else openLibrary(state.game);
         break;
       case 'review': state.ocrJob++; endReview(); openLibrary(state.game); break;
