@@ -20,31 +20,39 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 - Portrait 300 × 400, opaque RGB PNG.
 - Only four exact colors: (0,0,0), (255,255,255), (255,0,0), (255,255,0).
 - Photos: detect the card → straighten → trim black border → cover-fit 3:4
-  (fallback: center-crop) → resize → Floyd–Steinberg dither to the palette (weights 7/16, 3/16, 5/16, 1/16; nearest color by 0.30/0.59/0.11
-  weighted squared distance; clamp 0–255 before quantizing; row-major scan).
+  (fallback: center-crop) → resize → `convertForPanel`: levels (the photo's own
+  black and white points) → lift dark art → sharpen lightness → split each pixel
+  into ink shares (white, red, yellow, rest black) → serpentine Floyd–Steinberg
+  against the inks (weights 7/16, 3/16, 5/16, 1/16; nearest ink by 0.30/0.59/0.11
+  weighted squared distance; every second row right to left). Constants are in
+  `TUNE`; do not retune them casually.
 - Copy Card (text only): rendered, then every pixel snapped to nearest palette color.
 - Optional rotated export 400 × 300 for a landscape display.
-- `web/pipeline.js` `ditherFourColors` and `mobile/lib/src/services/image_processor.dart`
-  `_ditherToFourColors` must stay equivalent. Change one, change both.
+- `convertForPanel` in `web/pipeline.js` and in
+  `mobile/lib/src/services/image_processor.dart` must stay equivalent: same
+  constants, same order of operations, doubles throughout. Both test suites pin
+  it with the same fixture and hash. Change one, change both.
 
 ## Layout
 
 - `web/` — the web app. Vanilla HTML/CSS/JS, no build step, no framework.
   `index.html`, `styles.css`, four plain scripts loaded in this order (no
   bundler, no modules, each an IIFE that sets one namespace on `window`):
-  `pipeline.js` (`CDPipeline`: dither, detect, trim, fit, OCR image prep, text
-  card), `ocr.js` (`CDOcr`: Tesseract wrapper, `parseOcrText`, `mergeCopy`),
+  `pipeline.js` (`CDPipeline`: panel conversion, detect, trim, fit, OCR image
+  prep, text card, calibration), `ocr.js` (`CDOcr`: Tesseract wrapper, `parseOcrText`, `mergeCopy`),
   `storage.js` (`CDStorage`: IndexedDB, crypto, `repo`), `app.js` (UI only),
   then `sw.js`, `manifest.webmanifest`,
   `vendor/` (Tesseract.js 6.0.1 + LSTM cores + English model, vendored so OCR
   works offline), `test/verify.mjs` (Playwright, headless Chromium).
-- `mobile/` — Flutter app v0.2.0 (Android + iOS). See `mobile/README.md`.
+- `web/calibrate.html` — standalone calibration page, not linked from the app. Loads
+  `pipeline.js` only, stores nothing.
+- `mobile/` — Flutter app v0.3.0 (Android + iOS). See `mobile/README.md`.
 - `.github/workflows/pages.yml` — deploys `web/` to GitHub Pages on push to `main`.
 
 ## Commands
 
 ```sh
-cd web && npm install && npm test      # 68 checks: contract, auto-crop, storage, OCR parse + P/T, copy merge, live OCR, UI flows
+cd web && npm install && npm test      # 74 checks: contract, auto-crop, panel conversion, calibration, storage, OCR parse + P/T, copy merge, live OCR, UI flows
 cd web && npm run serve                 # http://localhost:8080
 cd web && npm run icons                 # regenerate icons/ with headless Chromium
 ```
@@ -54,7 +62,7 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
 
 ## Web app conventions
 
-- Photo pipeline: `detectCard` → `trimBorder` → `fitToCard` → resize + dither, with
+- Photo pipeline: `detectCard` → `trimBorder` → `fitToCard` → resize + `convertForPanel`, with
   the center crop as fallback and as the review screen's "Full frame" option. The
   detector is from scratch (no OpenCV); its thresholds are in `DETECT` / `TRIM`.
   Landscape cards warp to 1200×900, trim, then turn counterclockwise to portrait.
@@ -86,12 +94,28 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   literal colors in component rules except the four palette swatches.
 - Confirmations are in-page (two-tap buttons), never `alert`/`confirm`.
 
+## Calibration
+
+`INKS` holds red and yellow as the panel shows them, on a scale where the panel's
+own black is 0 and its own white is 1. It stays at the pure values until measured:
+
+1. Open `calibrate.html`, download the test pattern, and send it to the display with
+   EZ Sign in Pure Color mode. The striped row must look even; blotches or broken
+   lines mean EZ Sign is converting the image a second time.
+2. Photograph the display in bright, even light. Choose the photo on the page and tap
+   the four corners of the screen area, from the white square, clockwise.
+3. Copy the `const INKS = …` line into `web/pipeline.js`, and the same numbers into the
+   `red` / `yellow` defaults of the Dart `convertForPanel`. The fixture hash changes
+   with them: update it in both test suites.
+
 ## Mobile notes
 
 - No Flutter toolchain was available when the three post-v0.2.0 fixes were made
   (Keychain `first_unlock_this_device`, `NSMicrophoneUsageDescription`, Windows
   script iOS guard). Run `setup_windows.ps1` / `setup_macos.sh` and
   `flutter analyze` before trusting them.
+- The Dart `convertForPanel` port (0.3.0) was also written without a Flutter
+  toolchain. Run `flutter analyze` and `flutter test` before trusting it.
 - Android: `FLAG_SECURE` on every screen. iOS: privacy cover only (no screenshot block).
 
 ## Known gaps
