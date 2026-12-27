@@ -748,7 +748,9 @@ await page.click('#btn-final-back');
 await page.waitForSelector('#screen-library:not([hidden])');
 
 // Library thumbnails are smooth 96×128 images; the final preview stays pixelated.
-await page.waitForFunction(() => [...document.querySelectorAll('#list .thumb')].every(t => t.complete && t.naturalWidth > 0), null, { timeout: 10000 });
+// Wait for the redrawn list (one row per saved card): the previous one, already loaded, can still be showing.
+const savedCards = await page.evaluate(async () => (await window.__cardDisplay.repo.all('mtg')).length);
+await page.waitForFunction(saved => { const t = [...document.querySelectorAll('#list .thumb')]; return t.length === saved && t.every(i => i.complete && i.naturalWidth > 0); }, savedCards, { timeout: 10000 });
 const thumbState = await page.evaluate(() => {
   const t = document.querySelector('#list .thumb');
   return { w: t.naturalWidth, h: t.naturalHeight, rendering: getComputedStyle(t).imageRendering, count: document.querySelectorAll('#list .row').length };
