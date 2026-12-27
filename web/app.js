@@ -268,7 +268,8 @@
       // Both crops are made now; the corner editor keeps its own copy of the
       // photo in memory until this review ends. Nothing is stored.
       state.review = {
-        outputs: { full: preparePhoto(source, { crop: 'full' }), auto: null, manual: null }, crop: straight ? 'auto' : 'full',
+        outputs: { full: preparePhoto(source, { crop: 'full' }), auto: null, manual: null }, crop: straight ? 'auto' : 'manual',
+        unmarked: !straight, // no card found: the user marks the corners, or picks Full frame, before saving
         warnings: quality.warnings, edit: cornerSetup(source, found), autoText: {},
         cards: {}, light: 'even', second: null, // cards: per crop, the straightened card and how the light fell on it
       };
@@ -348,10 +349,11 @@
     const { outputs, crop } = state.review;
     for (const b of document.querySelectorAll('[data-crop]')) b.setAttribute('aria-pressed', String(b.dataset.crop === crop));
     $('btn-crop-auto').disabled = !outputs.auto;
-    $('crop-note').textContent = crop === 'manual' ? 'Cropped to your corners.'
+    $('btn-corner-ok').hidden = !state.review.unmarked;
+    $('btn-confirm').disabled = crop === 'manual' && (state.review.unmarked || !outputs.manual);
+    $('crop-note').textContent = crop === 'manual' ? (state.review.unmarked ? 'No clear card edge found. Drag the four handles onto the card’s corners, or tap Full frame to keep the whole photo.' : 'Cropped to your corners.')
       : crop === 'auto' ? 'Card found and straightened. If an edge is off, tap Corners.'
-      : outputs.auto ? 'This is the full frame.'
-      : 'No clear card edge found, so this is the full frame. Tap Corners to mark the card yourself.';
+      : 'This is the whole photo, with everything around the card. Tap Corners to mark the card.';
     $('corner-editor').hidden = crop !== 'manual';
     const { cards, light, second } = state.review, entry = cards[crop];
     $('light-row').hidden = !(entry && entry.changed);
@@ -372,7 +374,6 @@
     b.addEventListener('click', () => {
       if (!state.review || b.disabled) return;
       state.review.crop = b.dataset.crop;
-      $('btn-confirm').disabled = false;
       drawReview();
       if (b.dataset.crop === 'manual') openCornerEditor();
     });
@@ -411,8 +412,8 @@
     show('review', 'Review');
     const { ocrCanvas, ocrCorner } = state.review;
     state.review.ocrCanvas = state.review.ocrCorner = null;
-    $('btn-confirm').disabled = false;
     readReviewText(ocrCanvas, ocrCorner);
+    if (state.review.crop === 'manual') openCornerEditor();
   }
 
   // Read the card text into the review fields. On a second reading, a field
@@ -479,6 +480,7 @@
   function moveCorner(i, x, y) {
     const { photo, corners } = state.review.edit;
     corners[i] = [Math.min(photo.width, Math.max(0, x)), Math.min(photo.height, Math.max(0, y))];
+    state.review.unmarked = false;
     placeHandles();
   }
 
@@ -489,14 +491,15 @@
     if (!review) return;
     const card = straightenCard(review.edit.photo, review.edit.corners);
     $('corner-note').textContent = card ? 'Drag each handle onto a corner of the card.' : 'Those corners cross or are too close together. Drag them apart.';
-    $('btn-confirm').disabled = !card;
-    if (!card) { review.outputs.manual = null; delete review.cards.manual; return; }
+    if (!card) { review.outputs.manual = null; delete review.cards.manual; $('btn-confirm').disabled = true; return; }
     review.cards.manual = { straight: card, light: readLight(review.edit.photo, review.edit.corners) };
+    // The marked card alone decides: the table around it is neither glare nor blur.
+    review.warnings = isBlurry(card) ? ['The image may be blurry. Hold the phone steady and retake it.'] : [];
     const finished = finishCard('manual');
     drawReview();
     clearTimeout(cornerTimer);
     cornerTimer = setTimeout(() => {
-      if (state.review !== review || review.crop !== 'manual') return;
+      if (state.review !== review || review.crop !== 'manual' || review.unmarked) return;
       readReviewText(prepareForOcr(finished), finished.height > finished.width ? prepareCorner(finished) : null);
     }, 900);
   }
@@ -553,6 +556,13 @@
       moveCorner(i, corners[i][0] + step[0] * size, corners[i][1] + step[1] * size);
       applyCorners();
     });
+  });
+
+  // The starting corners already fit the card: accept them as they are.
+  $('btn-corner-ok').addEventListener('click', () => {
+    if (!state.review) return;
+    state.review.unmarked = false;
+    applyCorners();
   });
 
   // Swap opposite corners: the card comes out the other way up.
