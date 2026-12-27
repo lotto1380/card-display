@@ -54,7 +54,7 @@ put it on a Santek EZ Sign e-paper display. Two apps, one output contract.
 ## Commands
 
 ```sh
-cd web && npm install && npm test      # 107 checks: contract, auto-crop, crop safety, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
+cd web && npm install && npm test      # 114 checks: contract, auto-crop, crop safety, corner editor, panel conversion, calibration, light and second photo, storage, OCR parse + P/T, copy merge, live OCR, UI flows
 cd web && npm run serve                 # http://localhost:8080
 cd web && npm run icons                 # regenerate icons/ with headless Chromium
 ```
@@ -65,7 +65,7 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
 ## Web app conventions
 
 - Photo pipeline: `detectCard` → `trimBorder` → `fitToCard` → resize + `convertForPanel`, with
-  the center crop as fallback and as the review screen's "Full frame" option. The
+  the center crop as the review screen's "Full frame" option. The
   detector is from scratch (no OpenCV); its thresholds are in `DETECT` / `TRIM`, tested
   as a set: do not retune them casually.
 - `findCardQuad` fits the background as a color plane per channel (`fitBackground`), then
@@ -73,8 +73,14 @@ cd web && npm run icons                 # regenerate icons/ with headless Chromi
   table. For each step it fits one straight line per side of the largest blob
   (`blobQuad`) and checks size, shape and that the blob's edge really runs along each
   line (`gradeQuad`), and that nothing else stands out just outside (`strayShare`). The
-  largest shape that passes is returned with `sure: true`. `sure: false` is only a
+  largest shape that passes is returned with `sure: true`. When no color step gives a sure
+  card (a patterned table such as wood hides it), `findFrameQuad` looks for a black border:
+  four long straight steps from lighter outside to nearly black inside, with a band of black
+  behind each and the table's own hue and grain beside it. Steps are ratios, so lamp light and
+  shadows do not matter; its thresholds are in `FRAME`, tested as a set too. `sure: false` is only a
   starting point for the corner handles, never a crop: `detectCard` returns null for it.
+- With no sure card the review opens on Corners, never on Full frame: `state.review.unmarked`
+  keeps Confirm disabled until the user moves a handle, accepts the corners, or picks Full frame.
 - Corners editor (review screen, `data-crop="manual"`): four handles, dragged or nudged
   with the arrow keys; `straightenCard` warps from them. A manual crop skips the border
   trim (`preparePhoto` `trim: false`): what the user marks is exactly what is used. The

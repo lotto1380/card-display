@@ -1,6 +1,6 @@
 /* Card Display service worker: the app shell is precached; the text-recognition
    files are cached the first time they are used, so later scans work offline. */
-const VERSION = 'card-display-v0.7.0';
+const VERSION = 'card-display-v0.8.0';
 const SHELL = ['./', './index.html', './styles.css', './pipeline.js', './light.js', './ocr.js', './storage.js', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', event => {
