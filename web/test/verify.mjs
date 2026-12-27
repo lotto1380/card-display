@@ -452,6 +452,59 @@ await page.evaluate(() => {
     return { photo: c, corners };
   };
 });
+
+// Black border on a patterned table: wood grain, lamp light, a shadow. Invented faces only.
+const wood = await page.evaluate(() => {
+  const cd = window.__cardDisplay, S = window.__scenes;
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  // Brown boards with dark streaks and two gaps between boards.
+  S.woodTable = () => {
+    const c = document.createElement('canvas'); c.width = 1200; c.height = 1600;
+    const g = c.getContext('2d');
+    g.fillStyle = '#b06a2a'; g.fillRect(0, 0, 1200, 1600);
+    for (let i = 0; i < 2600; i++) {
+      g.fillStyle = ['#7a4014', '#4a260c', '#dc9440', '#2a170a'][Math.floor(random() * 4)];
+      g.fillRect(random() * 1300 - 100, random() * 1600, 60 + random() * 300, 3 + random() * 12);
+    }
+    g.fillStyle = '#1c120a'; g.fillRect(0, 175, 1200, 9); g.fillRect(0, 1390, 1200, 11);
+    return c;
+  };
+  // Lamp at the upper left, shadow over the bottom, like a phone held over a card.
+  S.lampAndShadow = c => {
+    const g = c.getContext('2d'), id = g.getImageData(0, 0, c.width, c.height), d = id.data;
+    for (let y = 0, p = 0; y < c.height; y++) for (let x = 0; x < c.width; x++, p += 4) {
+      const u = x / c.width, v = y / c.height, l = (1.15 - 0.3 * v) * (1 - 0.55 / (1 + Math.exp(-(v - 0.72) / 0.05))), shine = 55 * Math.exp(-((u - 0.3) ** 2 + (v - 0.3) ** 2) * 9);
+      for (let k = 0; k < 3; k++) d[p + k] = d[p + k] * l + shine;
+    }
+    g.putImageData(id, 0, 0);
+    return c;
+  };
+  S.onWood = (card, degrees) => {
+    const c = S.woodTable(), g = c.getContext('2d'), a = degrees * Math.PI / 180;
+    g.save(); g.translate(600, 800); g.rotate(a); g.drawImage(card, -350, -490); g.restore();
+    return { photo: c, corners: [[-350, -490], [350, -490], [350, 490], [-350, 490]].map(([x, y]) => [600 + x * Math.cos(a) - y * Math.sin(a), 800 + x * Math.sin(a) + y * Math.cos(a)]) };
+  };
+  const off = (s, lit) => {
+    const q = cd.findCardQuad(lit ? S.lampAndShadow(s.photo) : s.photo);
+    return q && q.sure ? Math.max(...q.corners.map((c, i) => Math.hypot(c[0] - s.corners[i][0], c[1] - s.corners[i][1]))) : null;
+  };
+  // A light-bordered card whose dark art box has a card's proportions, sideways.
+  const light = document.createElement('canvas'); light.width = 700; light.height = 980;
+  const g = light.getContext('2d');
+  g.fillStyle = '#efece4'; g.fillRect(0, 0, 700, 980); g.fillStyle = '#1d1f22'; g.fillRect(40, 110, 620, 444);
+  g.fillStyle = '#111'; g.font = '30px Arial'; for (let i = 0; i < 8; i++) g.fillText('Synthetic rules text line ' + i, 50, 620 + i * 42);
+  const art = cd.findCardQuad(S.onWood(light, 2).photo);
+  const empty = cd.findCardQuad(S.lampAndShadow(S.woodTable()));
+  const dark = cd.findCardQuad(S.onTable(S.tokenCard(), '#0d0d0f', 3).photo);
+  return { plain: off(S.onWood(S.tokenCard(), -4)), lit: off(S.onWood(S.tokenCard(), 3), true), card: off(S.onWood(S.card(true), 5), true), art: art && art.sure ? art.landscape : null, empty: !!(empty && empty.sure), dark: !!(dark && dark.sure) };
+});
+const near = v => v !== null && v < 16;
+check('black-bordered card on wood is found', near(wood.plain), String(wood.plain));
+check('black-bordered card on wood under a lamp and a shadow is found', near(wood.lit) && near(wood.card), JSON.stringify([wood.lit, wood.card]));
+check('dark art inside a light border is not taken for the card', wood.art !== true, String(wood.art));
+check('an empty wooden table is not a card', !wood.empty);
+check('black border on a black table is left to the corner handles', !wood.dark);
 const safety = await page.evaluate(() => {
   const cd = window.__cardDisplay, S = window.__scenes;
   const worst = (found, truth) => Math.max(...found.corners.map((p, i) => Math.hypot(p[0] - truth[i][0], p[1] - truth[i][1]))) / 980;
