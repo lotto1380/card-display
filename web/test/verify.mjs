@@ -314,6 +314,95 @@ const [patternDownload] = await Promise.all([calPage.waitForEvent('download', { 
 check('calibrate.html loads cleanly and offers the pattern download', calErrors.length === 0 && patternDownload.suggestedFilename() === 'test-pattern_400x300.png', [patternDownload.suggestedFilename(), ...calErrors].join(' | '));
 await calPage.close();
 
+// Light: evening out, two photos, warnings. Invented card faces only, on made-up tables.
+const light = await page.evaluate(() => {
+  const cd = window.__cardDisplay, W = 900, H = 1200;
+  const make = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+  const face = other => {
+    const c = make(630, 880), g = c.getContext('2d');
+    g.fillStyle = '#0c0c0c'; g.fillRect(0, 0, 630, 880);
+    g.fillStyle = '#d6d8ce'; g.fillRect(30, 30, 570, 56); g.fillRect(30, 500, 570, 50);
+    g.fillStyle = '#26241f'; g.fillRect(34, 92, 562, 402); // art that is dark on purpose
+    g.fillStyle = '#b3261e'; g.fillRect(60, 380, 150, 90);
+    g.fillStyle = '#e8d24a'; g.beginPath(); g.arc(other ? 200 : 430, 230, 90, 0, 7); g.fill();
+    g.fillStyle = '#ece8dc'; g.fillRect(34, 556, 562, 290);
+    g.fillStyle = '#111'; g.font = 'bold 36px Arial'; g.fillText(other ? 'Another Test' : 'Test Card', 46, 72); g.fillText(other ? 'Second Kind' : 'Test Type Line', 46, 538);
+    g.font = '28px Arial';
+    for (let i = 0; i < 6; i++) g.fillText(other ? 'Different words here, line ' + i * 7 : 'Synthetic rules text number ' + i, 50, 600 + i * 42);
+    return c;
+  };
+  // A photo of the face on a table: turned by deg, then lit by light(u, v) and
+  // given a patch of glare at spot (card position, strength). Returns { photo, corners }.
+  const shoot = ({ table = '#e2e0dc', deg = 2, light = () => 1, tint = [1, 1, 1], spot, other, extra, half = 0 } = {}) => {
+    const c = make(W, H), g = c.getContext('2d'), a = deg * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+    g.fillStyle = table; g.fillRect(0, 0, W, H);
+    if (extra) extra(g);
+    g.save(); g.translate(W / 2, H / 2); g.rotate(a + half * Math.PI); g.drawImage(face(other), -315, -440); g.restore();
+    const id = g.getImageData(0, 0, W, H), d = id.data;
+    for (let y = 0, p = 0; y < H; y++) for (let x = 0; x < W; x++, p += 4) {
+      const dx = x - W / 2, dy = y - H / 2, u = (dx * cos + dy * sin) / 630 + 0.5, v = (dy * cos - dx * sin) / 880 + 0.5;
+      const l = light(x / W, y / H);
+      const shine = spot && u > 0 && u < 1 && v > 0 && v < 1 ? 150 * Math.exp(-(((u - spot[0]) / 0.25) ** 2) - ((v - spot[1]) / 0.16) ** 2) : 0;
+      for (let k = 0; k < 3; k++) d[p + k] = d[p + k] * l * tint[k] + shine;
+    }
+    g.putImageData(id, 0, 0);
+    return { photo: c, corners: [[-315, -440], [315, -440], [315, 440], [-315, 440]].map(([x, y]) => [W / 2 + x * cos - y * sin, H / 2 + x * sin + y * cos]) };
+  };
+  window.__shoot = shoot; // the review flow below uses the same photos
+  const card = s => cd.straightenCard(s.photo, s.corners);
+  const even = s => { const c = card(s); return cd.evenLight(c, cd.readLight(s.photo, s.corners)); };
+  // Mean color of a box given in face pixels.
+  const mean = (c, x, y, w, h) => {
+    const k = c.width / 630, m = c.height / 880, d = c.getContext('2d').getImageData(Math.round(x * k), Math.round(y * m), Math.round(w * k), Math.round(h * m)).data, s = [0, 0, 0];
+    for (let p = 0; p < d.length; p += 4) for (let q = 0; q < 3; q++) s[q] += d[p + q];
+    return s.map(v => v / (d.length / 4));
+  };
+  const gap = (a, b) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  const rules = [470, 570, 110, 260], bar = [330, 36, 250, 44], art = [80, 110, 200, 100], red = [70, 390, 130, 70];
+  const off = (c, ref) => Math.max(...[rules, bar, art, red].map(b => gap(mean(c, ...b), mean(ref, ...b))));
+
+  const clean = card(shoot()), out = {};
+  const plain = shoot();
+  out.untouched = [plain, shoot({ table: '#7a7c80' }), shoot({ table: '#8c5c32' })].every(s => { const c = card(s); return cd.evenLight(c, cd.readLight(s.photo, s.corners)) === c; });
+  const falloff = shoot({ light: (x, y) => 1.05 - 0.7 * (0.75 * y + 0.25 * x) });
+  const top = card(falloff);
+  // Brightest light on the card is just under 1, so compare after matching the title bar.
+  const same = c => { const k = mean(clean, ...bar)[1] / mean(c, ...bar)[1]; return Math.max(...[rules, art].map(b => Math.abs(mean(c, ...b)[1] * k - mean(clean, ...b)[1]))); };
+  out.falloff = [same(top), same(even(falloff))];
+  const shadow = shoot({ light: (x, y) => 1 - 0.5 / (1 + Math.exp(-(y - 0.55) / 0.02)) });
+  out.shadow = [same(card(shadow)), same(even(shadow))];
+  const blue = shoot({ tint: [0.86, 0.97, 1.08] });
+  out.tint = [off(card(blue), clean), off(even(blue), clean)];
+  const phone = shoot({ extra: g => { g.fillStyle = '#1e1e22'; g.fillRect(0, 900, 110, 300); } });
+  out.object = off(even(phone), clean);
+
+  const a = shoot({ spot: [0.7, 0.8] }), b = shoot({ spot: [0.25, 0.3], deg: -4 });
+  const merged = cd.mergeCards(card(a), card(b), true);
+  out.merge = [off(card(a), clean), merged ? off(merged.card, clean) : null];
+  const flipped = cd.mergeCards(card(a), card(shoot({ spot: [0.75, 0.7], half: 1 })), true);
+  out.flipped = flipped ? off(flipped.card, clean) : null;
+  out.stranger = cd.mergeCards(card(a), card(shoot({ other: true })), true);
+
+  const warn = s => { const c = card(s), l = cd.readLight(s.photo, s.corners), e = cd.evenLight(c, l); return cd.checkLight(e, l, e !== c); };
+  out.warnPlain = warn(plain);
+  out.warnGlare = warn(a);
+  out.warnDark = warn(shoot({ light: (x, y) => 1.05 - 0.85 * y }));
+  const soft = make(90, 120); soft.getContext('2d').drawImage(clean, 0, 0, 90, 120);
+  const blurred = make(900, 1200); blurred.getContext('2d').drawImage(soft, 0, 0, 900, 1200);
+  out.blurry = [cd.isBlurry(clean), cd.isBlurry(blurred)];
+  return out;
+});
+check('even light leaves the card untouched on white, gray and brown', light.untouched);
+check('lamp falloff is evened out, dark art stays dark', light.falloff[0] > 50 && light.falloff[1] < 12, light.falloff.map(v => v.toFixed(1)).join(' → '));
+check('a shadow edge across the card is evened out', light.shadow[0] > 60 && light.shadow[1] < 16, light.shadow.map(v => v.toFixed(1)).join(' → '));
+check('bluish light on white paper is corrected', light.tint[0] > 20 && light.tint[1] < 15, light.tint.map(v => v.toFixed(1)).join(' → '));
+check('something dark next to the card is not read as light', light.object < 6, light.object.toFixed(1));
+check('two photos: glare is filled in', light.merge[0] > 25 && light.merge[1] !== null && light.merge[1] < 12, JSON.stringify(light.merge));
+check('two photos: an upside-down second photo still works', light.flipped !== null && light.flipped < 12, String(light.flipped));
+check('two photos: a different card is refused', light.stranger === null);
+check('warnings: none on a good photo, glare named by place, deep shadow named', light.warnPlain.length === 0 && light.warnGlare.length === 1 && /^Glare .*bottom right/.test(light.warnGlare[0]) && /bottom.*much darker/.test(light.warnDark.join()), JSON.stringify([light.warnPlain, light.warnGlare, light.warnDark]));
+check('blur check: sharp passes, blurred fails', light.blurry[0] === false && light.blurry[1] === true, JSON.stringify(light.blurry));
+
 // Crop safety: black-framed cards on dark tables. Invented faces only.
 await page.evaluate(() => {
   const S = window.__scenes;
